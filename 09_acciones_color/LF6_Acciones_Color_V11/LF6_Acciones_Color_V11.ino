@@ -1,0 +1,1464 @@
+#include <Arduino.h>
+#include <Wire.h>
+#include <cstring>
+#include <cstdlib>
+#include <cmath>
+#include <cstdio>
+
+// LF6 referencia: blob Git fec3e9b05ede7229069528f1dedda17ea5350aa3.
+// Solo interfaz local, orden S1/S2 corregido y medicion de periodo.
+// LF6 referencia v2: memoria lateral, tolerancia ajustable y registro de eventos.
+// V3: APDS local y cruce de color; sin Raspberry ni cambios en ecuaciones PD.
+// V4: calibracion RGB con iluminacion propia; umbral y margen separados para verde.
+// V5: diagnostico A/B de RGB y captura de muestras en marcha sin imprimir.
+// V6: sintonizacion local del seguimiento y barrido, sin cambiar el PD ni RGB por defecto.
+// V7: G2 por defecto; verificacion de recuperacion con freno y lecturas estables.
+// V8: modo de giro por sensor extremo, salida por centro y busqueda acotada.
+// V8.1: diagnostico de primera perdida sostenida, opcional, sin modificar el PD.
+// V9: PWM de cruce ajustable, salida IR confirmable y diagnostico temporal de cruces.
+// V10: ajuste local de umbral y margen verde; conserva rojo, azul y control de V9.
+// V10.1: habilita margen verde experimental de 1 pp, sin cambiar valores por defecto.
+// V10.2: firma verde alternativa opcional (contraste G-R), sin cambiar el control.
+// V10.3: firma roja opcional y configurable, sin cambios en verde, azul ni control.
+// V10.4: balance de cruce y salida centrada opcionales, diagnostico IR por ultimo cruce.
+// V11: conteo por entrada confirmada, acciones temporizadas y retroceso por historial.
+// Los ajustes se guardan en RAM; solo se permiten detenido y con el freno completado.
+
+// --- Pines del driver ---
+const int PIN_PWMA = 25;
+const int PIN_AIN1 = 26;
+const int PIN_AIN2 = 14;
+const int PIN_PWMB = 13;
+const int PIN_BIN1 = 16;
+const int PIN_BIN2 = 17;
+const int PIN_STBY = 4;
+const int PIN_LED  = 2;   // LED azul de la placa
+
+// --- Pines del sensor de línea, en orden S1, S2, S3, S4, S5 ---
+const int NUM_SENSORES = 5;
+const int PINES_SENSORES[NUM_SENSORES] = {39, 36, 34, 35, 19};
+
+// --- Sentido de los motores (calibrado en la prueba D2) ---
+const bool INVERTIR_IZQUIERDA = true;
+const bool INVERTIR_DERECHA   = true;
+
+// --- Orientación del sensor ---
+const bool S1_A_LA_IZQUIERDA = true;
+
+// --- Interruptor general de los motores ---
+const bool MOTORES_HABILITADOS = true;
+
+// --- PWM ---
+const uint32_t FRECUENCIA_PWM = 20000;
+const uint8_t  RESOLUCION_PWM = 10;
+const int32_t  PWM_TOPE = 1023;
+
+// --- Velocidad y límite de voltaje ---
+const float VOLTAJE_BATERIA = 8.4;   // batería llena
+const float VOLTAJE_MOTOR   = 4.5;   // voltaje nominal de los motores
+const int32_t PWM_BASE_ORIGINAL = (int32_t)(VOLTAJE_MOTOR / VOLTAJE_BATERIA * PWM_TOPE);
+int32_t PWM_BASE = 480; // G2, referencia experimental
+const int32_t PWM_LIMITE_MOTOR = PWM_BASE_ORIGINAL;   // ninguna orden puede pasar de 4.5 V
+const int32_t PWM_TOPE_SEGURIDAD = 716;      // revisión: PWM_BASE nunca debe pasar del 70 %
+
+// --- Control PD ---
+const int   PESOS[NUM_SENSORES] = {-2, -1, 0, 1, 2};
+float KP = 288.0;       // corrección por unidad de error
+float KD = 720.0;       // corrección por cambio del error en un ciclo
+float ALFA_FILTRO = 0.2;         // fracción que avanza el error filtrado en cada ciclo
+float REDUCCION_EN_CURVA = 0.3;  // con error 2, la velocidad base baja 30 %
+
+// --- Pérdida de línea ---
+unsigned long TIEMPO_TOLERANCIA_MS = 100;               // pérdida breve: mantiene la última orden
+int32_t PWM_BUSQUEDA = (int32_t)(0.75 * PWM_BASE_ORIGINAL);       // velocidad de los pulsos de búsqueda
+unsigned long PULSO_MS = 80;                            // duración de cada pulso de giro
+const unsigned long PAUSA_MS = 40;                            // frenado entre pulsos
+const int NUM_TRAMOS = 4;
+const int PULSOS_POR_TRAMO[NUM_TRAMOS] = {3, 6, 9, 12};
+
+// --- Seguridad y tiempos ---
+const unsigned long TIEMPO_TODO_NEGRO_MS = 500;
+const unsigned long DURACION_FRENO_MS    = 300;    // freno activo antes de apagar el driver
+const unsigned long PERIODO_CONTROL_MS   = 5;
+const unsigned long PERIODO_IMPRESION_MS = 200;
+
+// Motivo del último paro (byte 3 de LEER_ESTADO y número de parpadeos del LED)
+const uint8_t MOTIVO_NINGUNO          = 0;   // detenido por FIN o recién encendido
+const uint8_t MOTIVO_BARRIDO          = 1;   // terminó el barrido sin encontrar la línea
+const uint8_t MOTIVO_CRUCE_COLOR      = 3;   // tiempo de cruce agotado
+const uint8_t MOTIVO_RETROCESO = 5; // historial insuficiente o retorno inseguro
+const uint8_t MOTIVO_DIAG_IR          = 4;   // paro voluntario de diagnostico IR
+const uint8_t MOTIVO_TODO_NEGRO       = 2;   // todos los sensores en negro por más de 0.5 s
+
+// --- Estado general ---
+enum Estado { SIGUIENDO, TOLERANCIA, BUSCANDO, DETENIDO, CRUZANDO_COLOR, GIRO };
+const char *NOMBRES_ESTADO[] = {"SIG", "TOL", "BUS", "DET", "COLOR", "GIRO"};
+Estado estado = DETENIDO;            // al encender espera START o BOOT
+uint8_t motivoParo = MOTIVO_NINGUNO;
+int ultimoLado = 0;                  // -1 izquierda, 0 sin memoria, +1 derecha
+bool conservarMemoria = true;
+bool diagnosticoIR = false;
+uint8_t muestrasSinLineaDiag = 0;
+const uint8_t MUESTRAS_DIAG_IR = 3;
+bool traza = false;                  // evitar impresiones durante marcha por defecto
+unsigned long inicioPerdidaMs = 0;
+bool todoNegroActivo = false;
+unsigned long inicioTodoNegroMs = 0;
+unsigned long ultimoInstanteControlMs = 0;
+unsigned long ultimoInstanteImpresionMs = 0;
+bool frenoPendiente = false;
+unsigned long inicioFrenoMs = 0;
+int lecturas[NUM_SENSORES];
+
+// --- Control PD ---
+float errorFiltrado = 0;
+float errorFiltradoAnterior = 0;
+bool reiniciarFiltro = true;
+int32_t comandoIzq = 0;
+int32_t comandoDer = 0;
+
+// --- APDS-9960: mismo bus B y pines del demo de color ---
+const int PIN_SDA_RGB = 32, PIN_SCL_RGB = 33, PIN_INT_RGB = 27;
+const uint8_t APDS_DIRECCION = 0x39;
+const uint8_t REG_ENABLE = 0x80, REG_ATIME = 0x81, REG_CONTROL = 0x8F;
+const uint8_t REG_PERS = 0x8C, REG_ID = 0x92, REG_STATUS = 0x93;
+const uint8_t REG_CDATAL = 0x94, REG_CICLEAR = 0xE6;
+const uint8_t ATIME_RGB = 0xF6; // 10 x 2.78 ms = 27.8 ms
+const uint8_t GANANCIA_RGB = 0x02; // 16x, provisional; compensar integracion corta
+const uint16_t SATURACION_RGB = 10250; // 1025 x 10 ciclos
+const uint32_t SUMA_MINIMA_RGB = 60, PORCENTAJE_DOMINANTE = 45;
+uint32_t PORCENTAJE_VERDE = 40, MARGEN_VERDE = 4; // margen en puntos porcentuales
+bool firmaVerde = false; // OFF conserva exactamente el clasificador V10.1
+bool firmaRoja = false; // OFF conserva la regla roja original de 45%
+uint32_t umbralFirmaRoja = 37, margenRojoVerde = 7, margenRojoAzul = 4;
+const unsigned long SONDEO_RGB_MS = 45, CADUCIDAD_RGB_MS = 150;
+const uint8_t MUESTRAS_COLOR = 2, MUESTRAS_SALIDA = 2;
+unsigned long VENTANA_COLOR_MS = 300, LIMITE_CRUCE_MS = 800;
+int32_t PWM_CRUCE = PWM_BASE_ORIGINAL * 3 / 4; // por defecto, comportamiento V8.1
+uint8_t MUESTRAS_FIN_COLOR = 1; // configurable: 1 conserva salida original
+uint8_t muestrasFinColor = 0;
+// Balance positivo: reducir el lado derecho (giro hacia derecha).
+int32_t balanceCruce = 0;
+bool salidaCentradaColor = false;
+const int32_t PWM_SALIDA_COLOR = 260, KP_SALIDA_COLOR = 60;
+unsigned long irUtilCruce=0, irCentroCruce=0, irLateralCruce=0;
+long primeraIRCruce=-1;
+const char *resultadoCruce="NINGUNO";
+uint8_t ultimaMascaraUtil=0, mascaraEntradaCruce=0, mascaraSalidaCruce=0;
+unsigned long ultimoIRUtilMs=0, edadIREntrada=0;
+unsigned long rechazosFinColor = 0, recaidasColor = 0, anticipacionesExpiradas = 0;
+unsigned long ultimaLatenciaColor = 0, ultimaDuracionColor = 0, ultimoFinColor = 0;
+bool observarFinColor = false, ultimoCruceCompleto = false;
+const unsigned long VIGILANCIA_FIN_COLOR_MS = 50;
+
+enum ColorRGB { COLOR_NINGUNO, COLOR_ROJO, COLOR_VERDE, COLOR_AZUL };
+ColorRGB colorRGB = COLOR_NINGUNO, candidatoRGB = COLOR_NINGUNO;
+ColorRGB colorPendiente = COLOR_NINGUNO, colorCruce = COLOR_NINGUNO;
+ColorRGB ultimoColorCruzado = COLOR_NINGUNO;
+// Acciones locales: asignables solo en DET; NINGUNA permite diagnostico.
+enum AccionColor { ACC_NINGUNA, ACC_FRENO, ACC_RETRO, ACC_VELOCIDAD };
+const char *NOMBRES_ACCION[]={"NINGUNA","FRENO","RETROCESO","VELOCIDAD"};
+AccionColor accionesColor[4]={ACC_NINGUNA,ACC_NINGUNA,ACC_NINGUNA,ACC_NINGUNA};
+unsigned long segmentosColor[4]={0}, accionesIniciadas[4]={0}, accionesTerminadas[4]={0};
+enum FaseAccion { FA_NINGUNA, FA_FRENO, FA_PAUSA_RETRO, FA_RETRO, FA_PAUSA_ADELANTE, FA_RETORNO, FA_REENTRADA };
+const char *NOMBRES_FASE[]={"NINGUNA","FRENO","PAUSA_RETRO","RETROCESO","PAUSA_ADELANTE","RETORNO","REENTRADA"};
+FaseAccion faseAccion=FA_NINGUNA;
+unsigned long inicioFaseAccion=0;
+const unsigned long FRENO_COLOR_MS=10000, RETRO_COLOR_MS=3000, PAUSA_SENTIDO_MS=150;
+const unsigned long LIMITE_REENTRADA_MS=800;
+// Historial de ordenes realmente aplicadas, no odometria. 700*5ms >=3s.
+struct OrdenRetro { uint32_t t; int16_t izq,der; };
+const uint16_t CAP_RETRO=700;
+OrdenRetro historialRetro[CAP_RETRO];
+uint16_t posRetro=0,cantRetro=0, cursorRetro=0, inicioRetroIndice=0, finRetroIndice=0;
+uint32_t anclaRetro=0;
+int32_t velocidadBaja=360, velocidadAlta=480;
+bool perfilesVelocidad=false, velocidadRapida=false;
+float kpPorPWM=0.6f,kdPorPWM=1.5f,crucePorPWM=1.0f;
+void limpiarRetro() { posRetro=cantRetro=0; }
+void aplicarPerfilVelocidad(bool alta) {
+  velocidadRapida=alta; PWM_BASE=alta?velocidadAlta:velocidadBaja;
+  KP=kpPorPWM*PWM_BASE; KD=kdPorPWM*PWM_BASE;
+  int32_t p=(int32_t)(crucePorPWM*PWM_BASE+0.5f);
+  PWM_CRUCE=p>PWM_LIMITE_MOTOR?PWM_LIMITE_MOTOR:(p<180?180:p);
+  reiniciarFiltro=true;
+}
+
+volatile bool avisoRGB = false;
+bool rgbIniciado = false, rgbValido = false, bloqueoColor = false;
+bool rgbHabilitado = true; // OFF solo para diagnostico de pista negra
+uint16_t clearRGB = 0, rojoRGB = 0, verdeRGB = 0, azulRGB = 0;
+uint8_t repeticionesRGB = 0, muestrasSinColor = 0;
+unsigned long ultimoIntentoRGB = 0, ultimoDatoRGB = 0;
+unsigned long inicioAnticipacion = 0, inicioCruce = 0;
+unsigned long anticipaciones = 0, cruces = 0, crucesCompletos = 0, fallosRGB = 0, interrupcionesRGB = 0;
+
+// Registro de las ultimas 1024 lecturas validas en marcha, sin Serial.
+const uint16_t CAP_RGB = 1024;
+struct RegistroRGB {
+  uint32_t t_ms;
+  uint16_t c,r,g,b;
+  uint8_t color, rep, pendiente, est, mascaraIR;
+};
+RegistroRGB historialRGB[CAP_RGB];
+uint16_t posRGB=0, cantRGB=0;
+unsigned long inicioRegistroRGB=0, muestrasRGB[4]={0,0,0,0}, totalRGB=0;
+uint8_t maxRepRGB[4]={0,0,0,0};
+uint32_t maxTiempoRGBus=0, maxDtRealUs=0;
+unsigned long intInicioRGB=0, fallosInicioRGB=0;
+
+void guardarRGB() {
+  if (estado==DETENIDO) return;
+  ++totalRGB; ++muestrasRGB[colorRGB];
+  if (repeticionesRGB>maxRepRGB[colorRGB]) maxRepRGB[colorRGB]=repeticionesRGB;
+  RegistroRGB &r=historialRGB[posRGB];
+  r.t_ms=(uint32_t)(ultimoDatoRGB-inicioRegistroRGB);
+  r.c=clearRGB; r.r=rojoRGB; r.g=verdeRGB; r.b=azulRGB;
+  r.color=colorRGB; r.rep=repeticionesRGB; r.pendiente=colorPendiente; r.est=estado;
+  // Mascara del ultimo ciclo PD (anterior a la lectura RGB actual).
+  r.mascaraIR=0;
+  for (int i=0;i<NUM_SENSORES;++i) if (lecturas[i]==LOW) r.mascaraIR|=(1U<<i);
+  posRGB=(posRGB+1)%CAP_RGB; if(cantRGB<CAP_RGB) ++cantRGB;
+}
+
+void IRAM_ATTR isrRGB() { avisoRGB = true; }
+
+const char *nombreColorRGB(ColorRGB c) {
+  switch (c) {
+    case COLOR_ROJO: return "ROJO";
+    case COLOR_VERDE: return "VERDE";
+    case COLOR_AZUL: return "AZUL";
+    default: return "NINGUNO";
+  }
+}
+
+bool escribirRGB(uint8_t reg, uint8_t valor) {
+  Wire1.beginTransmission(APDS_DIRECCION);
+  Wire1.write(reg); Wire1.write(valor);
+  return Wire1.endTransmission() == 0;
+}
+bool leerRGB(uint8_t reg, uint8_t *datos, uint8_t n) {
+  Wire1.beginTransmission(APDS_DIRECCION); Wire1.write(reg);
+  if (Wire1.endTransmission(false) != 0) return false;
+  if (Wire1.requestFrom(APDS_DIRECCION, n) != n) return false;
+  for (uint8_t i=0; i<n; ++i) datos[i] = Wire1.read();
+  return true;
+}
+bool limpiarIntRGB() {
+  Wire1.beginTransmission(APDS_DIRECCION); Wire1.write(REG_CICLEAR);
+  return Wire1.endTransmission() == 0;
+}
+bool iniciarRGB() {
+  if (!Wire1.begin(PIN_SDA_RGB, PIN_SCL_RGB, 100000)) return false;
+  Wire1.setTimeOut(5); // limite por transaccion, no garantiza periodo PD de 5 ms
+  uint8_t id = 0;
+  if (!leerRGB(REG_ID, &id, 1)) return false;
+  Serial.printf("APDS ID=0x%02X\n", (unsigned)id);
+  if (!escribirRGB(REG_ENABLE, 0) || !escribirRGB(REG_ATIME, ATIME_RGB) ||
+      !escribirRGB(REG_CONTROL, GANANCIA_RGB) || !escribirRGB(REG_PERS, 0) ||
+      !escribirRGB(0x84, 0xFF) || !escribirRGB(0x85, 0xFF) ||
+      !escribirRGB(0x86, 0) || !escribirRGB(0x87, 0) ||
+      !limpiarIntRGB() || !escribirRGB(REG_ENABLE, 0x01)) return false;
+  delay(10); // solo setup, motores apagados
+  pinMode(PIN_INT_RGB, INPUT_PULLUP);
+  attachInterrupt(digitalPinToInterrupt(PIN_INT_RGB), isrRGB, FALLING);
+  return escribirRGB(REG_ENABLE, 0x13); // PON | AEN | AIEN
+}
+
+ColorRGB clasificarRGB() {
+  uint32_t suma = (uint32_t)rojoRGB + verdeRGB + azulRGB;
+  if (suma < SUMA_MINIMA_RGB || clearRGB >= SATURACION_RGB ||
+      rojoRGB >= SATURACION_RGB || verdeRGB >= SATURACION_RGB || azulRGB >= SATURACION_RGB)
+    return COLOR_NINGUNO;
+  if ((uint32_t)rojoRGB * 100 >= PORCENTAJE_DOMINANTE*suma) return COLOR_ROJO;
+  // Firma roja complementaria: dominancia sobre ambos canales.
+  if (firmaRoja && (uint32_t)rojoRGB * 100 >= umbralFirmaRoja*suma &&
+      (uint32_t)rojoRGB * 100 >= (uint32_t)verdeRGB * 100 + margenRojoVerde*suma &&
+      (uint32_t)rojoRGB * 100 >= (uint32_t)azulRGB * 100 + margenRojoAzul*suma)
+    return COLOR_ROJO;
+  // Verde: umbral y margen configurables, 40% y 4 pp por defecto.
+  if ((uint32_t)verdeRGB * 100 >= PORCENTAJE_VERDE*suma &&
+      (uint32_t)verdeRGB * 100 >= (uint32_t)rojoRGB * 100 + MARGEN_VERDE*suma &&
+      (uint32_t)verdeRGB * 100 >= (uint32_t)azulRGB * 100 + MARGEN_VERDE*suma)
+    return COLOR_VERDE;
+  // Firma experimental: verde >=37%, G-R >=10 pp y G>=B.
+  // Complementa (no sustituye) la regla verde original.
+  if (firmaVerde && (uint32_t)verdeRGB * 100 >= 37u*suma &&
+      (uint32_t)verdeRGB * 100 >= (uint32_t)rojoRGB * 100 + 10u*suma &&
+      verdeRGB >= azulRGB)
+    return COLOR_VERDE;
+  if ((uint32_t)azulRGB * 100 >= PORCENTAJE_DOMINANTE*suma) return COLOR_AZUL;
+  return COLOR_NINGUNO;
+}
+void invalidarRGB() {
+  rgbValido = false; colorRGB = candidatoRGB = COLOR_NINGUNO;
+  repeticionesRGB = muestrasSinColor = 0;
+  colorPendiente = COLOR_NINGUNO;
+}
+void actualizarRGB() {
+  if (!rgbHabilitado || !rgbIniciado) return;
+  unsigned long ahora = millis();
+  if (rgbValido && ahora - ultimoDatoRGB > CADUCIDAD_RGB_MS) invalidarRGB();
+  // Espacio minimo entre lecturas para no confirmar dos veces la misma conversion.
+  if (ahora - ultimoIntentoRGB < 25) return;
+  bool porInt = avisoRGB;
+  if (!porInt && digitalRead(PIN_INT_RGB) != LOW && ahora - ultimoIntentoRGB < SONDEO_RGB_MS) return;
+  avisoRGB = false;
+  if (porInt) ++interrupcionesRGB;
+  ultimoIntentoRGB = ahora;
+  uint8_t status = 0, datos[8];
+  if (!leerRGB(REG_STATUS, &status, 1)) { ++fallosRGB; invalidarRGB(); return; }
+  if (!(status & 1)) { if (!limpiarIntRGB()) { ++fallosRGB; invalidarRGB(); } return; }
+  if (!leerRGB(REG_CDATAL, datos, 8) || !limpiarIntRGB()) {
+    ++fallosRGB; invalidarRGB(); return;
+  }
+  clearRGB = ((uint16_t)datos[1]<<8)|datos[0]; rojoRGB = ((uint16_t)datos[3]<<8)|datos[2];
+  verdeRGB = ((uint16_t)datos[5]<<8)|datos[4]; azulRGB = ((uint16_t)datos[7]<<8)|datos[6];
+  ultimoDatoRGB = millis(); rgbValido = true;
+  colorRGB = clasificarRGB();
+  if (colorRGB == COLOR_NINGUNO) {
+    candidatoRGB = COLOR_NINGUNO; repeticionesRGB = 0;
+    if (muestrasSinColor < MUESTRAS_SALIDA) ++muestrasSinColor;
+    if (muestrasSinColor >= MUESTRAS_SALIDA && estado != CRUZANDO_COLOR && colorPendiente == COLOR_NINGUNO)
+      bloqueoColor = false;
+    guardarRGB();
+    return;
+  }
+  muestrasSinColor = 0;
+  if (colorRGB != candidatoRGB) { candidatoRGB = colorRGB; repeticionesRGB = 1; }
+  else if (repeticionesRGB < MUESTRAS_COLOR) ++repeticionesRGB;
+  if (!bloqueoColor && repeticionesRGB >= MUESTRAS_COLOR &&
+      (estado == SIGUIENDO || estado == TOLERANCIA || estado == GIRO)) {
+    colorPendiente = candidatoRGB; inicioAnticipacion = ultimoDatoRGB;
+    bloqueoColor = true; ++anticipaciones;
+    if (traza) Serial.printf("ANTICIPACION %s\n", nombreColorRGB(colorPendiente));
+  }
+  guardarRGB();
+}
+void reiniciarAnticipacion() {
+  colorPendiente = colorCruce = candidatoRGB = COLOR_NINGUNO;
+  bloqueoColor = false; repeticionesRGB = muestrasSinColor = 0;
+}
+void imprimirRGB() {
+  Serial.printf("RGB C=%u R=%u G=%u B=%u color=%s valido=%u confirmado=%u armado=%s INT=%lu fallos=%lu\n",
+    (unsigned)clearRGB,(unsigned)rojoRGB,(unsigned)verdeRGB,(unsigned)azulRGB,
+    nombreColorRGB(colorRGB),(unsigned)rgbValido,(unsigned)(repeticionesRGB>=MUESTRAS_COLOR),
+    nombreColorRGB(colorPendiente),interrupcionesRGB,fallosRGB);
+}
+
+// --- Búsqueda por pulsos ---
+int direccionBusqueda = -1;          // -1 gira a la izquierda, +1 a la derecha
+int tramoBusqueda = 0;
+int pulsosDados = 0;
+bool enPulso = false;
+unsigned long inicioFaseMs = 0;
+// V7: no aceptar una deteccion fugaz durante el giro de busqueda.
+bool verificarRecuperacion = true, verificandoLinea = false;
+const unsigned long ASENTAMIENTO_MS = 25, LIMITE_BUSQUEDA_MS = 4500;
+const uint8_t MUESTRAS_RECUP = 3;
+unsigned long inicioBarridoMs = 0, inicioVerificacionMs = 0;
+uint8_t muestrasRecup = 0;
+unsigned long recIntentos = 0, recRechazos = 0, recConfirmadas = 0;
+// V8: giro asistido por sensores extremos, independiente del filtro PD.
+bool giroHabilitado = true, giroSinLinea = false, giroEnPausa = false;
+int ladoGiro = 0;
+int32_t PWM_GIRO = 411, PWM_INTERIOR_GIRO = 0;
+const unsigned long LIMITE_GIRO_MS = 300, LIMITE_GIRO_SIN_LINEA_MS = 120, PAUSA_REENTRADA_GIRO_MS = 80;
+unsigned long inicioGiroMs = 0, inicioGiroSinLineaMs = 0, finGiroMs = 0;
+unsigned long giros = 0, girosCentro = 0, girosOpuesto = 0, girosBusqueda = 0, girosLimite = 0, girosColor = 0;
+unsigned long mascarasIR[32] = {0};
+unsigned long perdidas = 0, recuperadas = 0, busquedas = 0;
+
+
+// =============================================================
+// Motores
+// =============================================================
+void moverLado(int pinPwm, int pinIn1, int pinIn2, int32_t velocidad, bool invertir) {
+  if (invertir) velocidad = -velocidad;
+  if (velocidad > PWM_LIMITE_MOTOR) velocidad = PWM_LIMITE_MOTOR;     // límite de 4.5 V
+  if (velocidad < -PWM_LIMITE_MOTOR) velocidad = -PWM_LIMITE_MOTOR;
+  if (velocidad >= 0) {
+    digitalWrite(pinIn1, HIGH);
+    digitalWrite(pinIn2, LOW);
+    ledcWrite(pinPwm, (uint32_t)velocidad);
+  } else {
+    digitalWrite(pinIn1, LOW);
+    digitalWrite(pinIn2, HIGH);
+    ledcWrite(pinPwm, (uint32_t)(-velocidad));
+  }
+}
+
+void mover(int32_t izq, int32_t der) {
+  moverLado(PIN_PWMA, PIN_AIN1, PIN_AIN2, izq, INVERTIR_IZQUIERDA);
+  moverLado(PIN_PWMB, PIN_BIN1, PIN_BIN2, der, INVERTIR_DERECHA);
+}
+
+void frenar() {
+  digitalWrite(PIN_AIN1, HIGH);
+  digitalWrite(PIN_AIN2, HIGH);
+  digitalWrite(PIN_BIN1, HIGH);
+  digitalWrite(PIN_BIN2, HIGH);
+  ledcWrite(PIN_PWMA, 0);
+  ledcWrite(PIN_PWMB, 0);
+}
+
+void soltar() {
+  digitalWrite(PIN_AIN1, LOW);
+  digitalWrite(PIN_AIN2, LOW);
+  digitalWrite(PIN_BIN1, LOW);
+  digitalWrite(PIN_BIN2, LOW);
+  ledcWrite(PIN_PWMA, 0);
+  ledcWrite(PIN_PWMB, 0);
+}
+
+// Frena ya; completarFreno() apaga el driver 300 ms después sin bloquear el programa
+void detenerMotores() {
+  if (estado==CRUZANDO_COLOR && !strcmp(resultadoCruce,"EN_CURSO")) resultadoCruce="STOP";
+  faseAccion=FA_NINGUNA; limpiarRetro();
+  frenar();
+  frenoPendiente = true;
+  inicioFrenoMs = millis();
+  estado = DETENIDO;
+  reiniciarAnticipacion();
+}
+
+void completarFreno() {
+  if (frenoPendiente && millis() - inicioFrenoMs >= DURACION_FRENO_MS) {
+    soltar();
+    digitalWrite(PIN_STBY, LOW);
+    frenoPendiente = false;
+  }
+}
+
+// Paro por seguridad: no vuelve a arrancar solo, solo con INICIO desde la interfaz
+void detenerPorSeguridad(const char *motivo, uint8_t codigo) {
+  detenerMotores();
+  motivoParo = codigo;
+  Serial.print("DETENIDO: ");
+  Serial.println(motivo);
+}
+
+// LED: fijo = esperando INICIO; parpadeos = motivo del paro; apagado = en marcha
+void actualizarLed() {
+  if (estado != DETENIDO) {
+    digitalWrite(PIN_LED, LOW);
+    return;
+  }
+  if (motivoParo == MOTIVO_NINGUNO) {
+    digitalWrite(PIN_LED, HIGH);
+    return;
+  }
+  unsigned long duracionParpadeos = motivoParo * 400UL;
+  unsigned long t = millis() % (duracionParpadeos + 1000);
+  bool encendido = (t < duracionParpadeos) && (t % 400 < 200);
+  digitalWrite(PIN_LED, encendido ? HIGH : LOW);
+}
+
+// =============================================================
+// Seguimiento de línea (igual que LF5)
+// =============================================================
+// Lee los 5 sensores; devuelve cuántos ven negro (LOW)
+int leerSensores() {
+  int numNegros = 0;
+  for (int i = 0; i < NUM_SENSORES; i++) {
+    lecturas[i] = digitalRead(PINES_SENSORES[i]);
+    if (lecturas[i] == LOW) numNegros++;
+  }
+  return numNegros;
+}
+
+// Más error = menos velocidad base y más freno en la rueda interior
+void calcularComando(float error, float derivada) {
+  float correccion = KP * error + KD * derivada;
+  float base = PWM_BASE * (1.0 - REDUCCION_EN_CURVA * fabs(error) / 2.0);
+  float izq = base;
+  float der = base;
+  if (correccion < 0) izq = base + correccion;   // línea a la izquierda: frena la rueda izquierda
+  else der = base - correccion;                  // línea a la derecha: frena la rueda derecha
+  if (izq < -base) izq = -base;
+  if (der < -base) der = -base;
+  comandoIzq = (int32_t)izq;
+  comandoDer = (int32_t)der;
+}
+
+// Calcula el error, lo filtra y aplica el control PD
+void seguirLinea(int numNegros) {
+  int sumaPesos = 0;
+  for (int i = 0; i < NUM_SENSORES; i++) {
+    if (lecturas[i] == LOW) sumaPesos += PESOS[i];
+  }
+  if (!S1_A_LA_IZQUIERDA) sumaPesos = -sumaPesos;
+
+  float error = (float)sumaPesos / numNegros;
+  if (sumaPesos < 0) ultimoLado = -1;
+  else if (sumaPesos > 0) ultimoLado = 1;
+  else if (!conservarMemoria) ultimoLado = 0;
+
+  if (reiniciarFiltro) {
+    // Al arrancar o al recuperar la línea: sin historia, la derivada empieza en 0
+    errorFiltrado = error;
+    errorFiltradoAnterior = error;
+    reiniciarFiltro = false;
+  } else {
+    errorFiltradoAnterior = errorFiltrado;
+    errorFiltrado += ALFA_FILTRO * (error - errorFiltrado);
+  }
+  float derivada = errorFiltrado - errorFiltradoAnterior;
+  calcularComando(errorFiltrado, derivada);
+}
+
+// Control exclusivo del cruce: sin marcha inversa ni termino derivativo.
+float errorIRColor(int n) {
+  int suma=0;
+  for (int i=0;i<NUM_SENSORES;++i) if (lecturas[i]==LOW) suma+=PESOS[i];
+  return (S1_A_LA_IZQUIERDA?1.0f:-1.0f)*suma/n;
+}
+void ordenCruceColor(int n) {
+  int32_t base=PWM_CRUCE;
+  bool guiar=salidaCentradaColor && n>0 && n<NUM_SENSORES;
+  if (guiar && base>PWM_SALIDA_COLOR) base=PWM_SALIDA_COLOR;
+  int32_t diferencia=balanceCruce;
+  if (guiar) diferencia+=(int32_t)(KP_SALIDA_COLOR*errorIRColor(n));
+  // Limitar la diferencia incluso al combinar balance y correccion.
+  if (diferencia>base) diferencia=base;
+  if (diferencia<-base) diferencia=-base;
+  comandoIzq=base+(diferencia<0?diferencia:0);
+  comandoDer=base-(diferencia>0?diferencia:0);
+}
+
+void iniciarBusqueda(unsigned long ahora) {
+  estado = BUSCANDO;
+  inicioBarridoMs = ahora; verificandoLinea = false; muestrasRecup = 0;
+  direccionBusqueda = (ultimoLado != 0) ? ultimoLado : -1;
+  tramoBusqueda = 0;
+  pulsosDados = 0;
+  enPulso = true;
+  inicioFaseMs = ahora;
+  if (traza) {
+    Serial.print("Linea perdida, buscando hacia ");
+    Serial.println(direccionBusqueda < 0 ? "la izquierda" : "la derecha");
+  }
+}
+
+// Avanza el barrido por pulsos; devuelve false si se detuvo por no encontrar la línea
+bool avanzarBusqueda(unsigned long ahora) {
+  if (enPulso) {
+    if (ahora - inicioFaseMs >= PULSO_MS) {
+      enPulso = false;
+      inicioFaseMs = ahora;
+      pulsosDados++;
+    }
+  } else if (ahora - inicioFaseMs >= PAUSA_MS) {
+    if (pulsosDados >= PULSOS_POR_TRAMO[tramoBusqueda]) {
+      tramoBusqueda++;
+      if (tramoBusqueda >= NUM_TRAMOS) {
+        detenerPorSeguridad("no se encontro la linea tras el barrido", MOTIVO_BARRIDO);
+        return false;
+      }
+      pulsosDados = 0;
+      direccionBusqueda = -direccionBusqueda;
+    }
+    enPulso = true;
+    inicioFaseMs = ahora;
+  }
+  comandoIzq = direccionBusqueda * PWM_BUSQUEDA;    // giro sobre su eje
+  comandoDer = -direccionBusqueda * PWM_BUSQUEDA;
+  return true;
+}
+
+// true = ciclo atendido aqui; false = permitir recuperar SIG por el bloque original.
+bool atenderVerificacion(unsigned long ahora, int n) {
+  if (estado != BUSCANDO || !verificarRecuperacion) return false;
+  if (ahora - inicioBarridoMs >= LIMITE_BUSQUEDA_MS) {
+    detenerPorSeguridad("limite de tiempo de busqueda V7", MOTIVO_BARRIDO);
+    return true;
+  }
+  bool util = n > 0 && n < NUM_SENSORES;
+  if (n == NUM_SENSORES) {
+    if (!todoNegroActivo) { todoNegroActivo = true; inicioTodoNegroMs = ahora; }
+    else if (ahora-inicioTodoNegroMs > TIEMPO_TODO_NEGRO_MS) {
+      detenerPorSeguridad("todos los sensores en negro durante busqueda", MOTIVO_TODO_NEGRO);
+      return true;
+    }
+  }
+  // 00000 no cuenta como linea valida. Frenar en vez de girar a ciegas.
+  if (!verificandoLinea && n > 0) {
+    verificandoLinea = true; inicioVerificacionMs = ahora; muestrasRecup = 0;
+    ++recIntentos;
+    if (enPulso) ++pulsosDados; // contar incluso el pulso interrumpido
+    enPulso = false; inicioFaseMs = ahora;
+  }
+  if (!verificandoLinea) return false;
+  if (n == 0) {
+    verificandoLinea = false; muestrasRecup = 0; ++recRechazos;
+    inicioFaseMs = ahora; // retomar el mismo tramo luego de la pausa
+    return true; // mantener freno este ciclo
+  }
+  if (!util) { muestrasRecup = 0; inicioVerificacionMs = ahora; return true; }
+  if (ahora-inicioVerificacionMs < ASENTAMIENTO_MS) return true;
+  if (++muestrasRecup < MUESTRAS_RECUP) return true;
+  verificandoLinea = false; ++recConfirmadas;
+  return false; // el bloque original reinicia el filtro y retoma el PD
+}
+
+// Devuelve el lado fisico SOLO si aparece un extremo, sin centro ni sensores del otro lado.
+int extremoVisible() {
+  if (lecturas[2] == LOW) return 0;
+  int lado = 0;
+  if (lecturas[0] == LOW && lecturas[3] == HIGH && lecturas[4] == HIGH) lado = -1;
+  else if (lecturas[4] == LOW && lecturas[0] == HIGH && lecturas[1] == HIGH) lado = 1;
+  return S1_A_LA_IZQUIERDA ? lado : -lado;
+}
+int ladoVisible() {
+  int suma = 0;
+  for (int i=0; i<NUM_SENSORES; ++i) if (lecturas[i]==LOW) suma += PESOS[i];
+  if (!S1_A_LA_IZQUIERDA) suma = -suma;
+  return (suma>0)-(suma<0);
+}
+void salirGiro(unsigned long ahora) {
+  estado = SIGUIENDO; reiniciarFiltro = true; giroSinLinea = false;
+  giroEnPausa = true; finGiroMs = ahora;
+}
+// true: se calculo la orden del giro; false: seguir con la maquina de estados habitual.
+bool atenderGiro(unsigned long ahora, int n, bool &inicioBusquedaEsteCiclo) {
+  if (!giroHabilitado) return false;
+  if (giroEnPausa && (ahora-finGiroMs >= PAUSA_REENTRADA_GIRO_MS ||
+                      (lecturas[2]==LOW && n<NUM_SENSORES))) giroEnPausa = false;
+  if (estado == SIGUIENDO && !giroEnPausa && n>0 && n<NUM_SENSORES && colorPendiente==COLOR_NINGUNO) {
+    int extremo = extremoVisible();
+    if (extremo) {
+      estado=GIRO; ladoGiro=extremo; ultimoLado=extremo;
+      inicioGiroMs=ahora; giroSinLinea=false; ++giros;
+    }
+  }
+  if (estado != GIRO) return false;
+  // La condicion de todo negro se atiende sin girar a ciegas.
+  if (n==NUM_SENSORES) {
+    comandoIzq=comandoDer=0; salirGiro(ahora); return false;
+  }
+  if (n==0) {
+    if (!giroSinLinea) { giroSinLinea=true; inicioGiroSinLineaMs=ahora; ++perdidas; }
+    if (ahora-inicioGiroSinLineaMs >= LIMITE_GIRO_SIN_LINEA_MS || ahora-inicioGiroMs >= LIMITE_GIRO_MS) {
+      ++girosBusqueda; giroSinLinea=false; giroEnPausa=true; finGiroMs=ahora;
+      ++busquedas; colorPendiente=COLOR_NINGUNO; iniciarBusqueda(ahora);
+      inicioBusquedaEsteCiclo=true; return false;
+    }
+  } else {
+    if (giroSinLinea) { ++recuperadas; giroSinLinea=false; }
+    if (lecturas[2]==LOW) { ++girosCentro; salirGiro(ahora); return false; }
+    if (ladoVisible()==-ladoGiro) { ++girosOpuesto; salirGiro(ahora); return false; }
+    if (ahora-inicioGiroMs >= LIMITE_GIRO_MS) { ++girosLimite; salirGiro(ahora); return false; }
+  }
+  // Solo el lado interior se detiene o gira despacio. No invertir ruedas en GIRO.
+  int32_t exterior = PWM_GIRO < PWM_BASE ? PWM_GIRO : PWM_BASE;
+  int32_t interior = PWM_INTERIOR_GIRO < exterior ? PWM_INTERIOR_GIRO : exterior;
+  comandoIzq = ladoGiro<0 ? interior : exterior;
+  comandoDer = ladoGiro<0 ? exterior : interior;
+  return true;
+}
+
+void aplicarMotores() {
+  if (!MOTORES_HABILITADOS) return;
+  if (estado == BUSCANDO && !enPulso) frenar();     // pausa entre pulsos
+  else mover(comandoIzq, comandoDer);
+}
+
+void imprimirEstado(int numNegros) {
+  Serial.print(NOMBRES_ESTADO[estado]);
+  Serial.print(" ");
+  for (int i = 0; i < NUM_SENSORES; i++) {
+    Serial.print(lecturas[i] == LOW ? "# " : ". ");
+  }
+  Serial.print(" negros=");
+  Serial.print(numNegros);
+  Serial.print(" errorF=");
+  Serial.print(errorFiltrado, 2);
+  Serial.print(" izq=");
+  Serial.print(comandoIzq);
+  Serial.print(" der=");
+  Serial.println(comandoDer);
+}
+
+// =============================================================
+// INICIO y FIN (los pide la Pi)
+// =============================================================
+// Arranca solo si hay línea bajo el sensor; si no, la Pi recibe RES_ERR_SIN_LINEA
+bool iniciarMarcha() {
+  if (estado != DETENIDO) return true;            // ya estaba en marcha
+  if (diagnosticoIR && (rgbHabilitado || giroHabilitado || verificarRecuperacion)) {
+    Serial.println("DIAG requiere RGB OFF, GIRO OFF, REC OFF."); return false;
+  }
+  int numNegros = leerSensores();
+  if (numNegros == 0 || numNegros == NUM_SENSORES) {
+    Serial.printf("INICIO IR rechazado: S=%d%d%d%d%d N=%d\n",lecturas[0],lecturas[1],lecturas[2],lecturas[3],lecturas[4],numNegros);
+    return false;
+  }
+  if (rgbHabilitado && (!rgbIniciado || !rgbValido || millis()-ultimoDatoRGB > CADUCIDAD_RGB_MS)) {
+    Serial.println("INICIO rechazado: RGB sin datos validos."); return false;
+  }
+  reiniciarAnticipacion();
+  faseAccion=FA_NINGUNA; limpiarRetro();
+  if (perfilesVelocidad) aplicarPerfilVelocidad(false);
+
+  frenoPendiente = false;
+  soltar();
+  comandoIzq = 0;
+  comandoDer = 0;
+  reiniciarFiltro = true;
+  ultimoLado = 0;
+  giroSinLinea=false; giroEnPausa=false; ladoGiro=0;
+  todoNegroActivo = false;
+  motivoParo = MOTIVO_NINGUNO;
+  estado = SIGUIENDO;
+  if (MOTORES_HABILITADOS) digitalWrite(PIN_STBY, HIGH);
+  Serial.println("INICIO: en marcha.");
+  return true;
+}
+
+void detenerMarcha() {
+  if (estado != DETENIDO) {
+    detenerMotores();
+    motivoParo = MOTIVO_NINGUNO;
+  } // conservar motivo si ya se detuvo por seguridad
+  Serial.println("FIN: detenido.");
+}
+
+// --- Interfaz local y diagnostico (no intervienen en las ecuaciones PD) ---
+const int PIN_BOOT = 0;
+bool prearranque = false, modoLinea = false, modoRGB = false;
+unsigned long inicioCuenta = 0, duracionCuenta = 0, ultimaLinea = 0;
+int bootCrudo = HIGH, bootEstable = HIGH;
+unsigned long cambioBoot = 0;
+char entrada[48]; unsigned int longitudEntrada = 0; bool desborde = false;
+unsigned long ciclos = 0, dtMax = 0, dtLargos = 0, ultimoCicloMedido = 0;
+bool hayCicloPrevio = false;
+uint64_t sumaDt = 0;
+
+// Dos buffers en RAM: últimos 400 ciclos y copia al entrar a BUSCANDO.
+// A 5 ms, cada uno cubre aproximadamente 2 segundos. No se escribe en flash.
+const uint16_t CAP_REG = 400;
+struct Registro {
+  uint32_t t_ms, dt_us;
+  float error, filtrado, derivada;
+  int16_t izq, der;
+  int8_t lado, dir;
+  uint8_t mascara, n, est, modo; // modo: 0=mover, 1=freno, 2=driver off
+};
+Registro historial[CAP_REG], captura[CAP_REG];
+uint16_t posReg=0, cantReg=0, posCap=0, cantCap=0;
+uint32_t inicioRegistro=0, previoUs=0, intervaloUs=0;
+bool previoUsValido=false;
+
+void registrarCiclo(unsigned long ahora, int n) {
+  Registro &r=historial[posReg];
+  r.t_ms=(uint32_t)(ahora-inicioRegistro); r.dt_us=intervaloUs;
+  int suma=0; r.mascara=0;
+  for (int i=0;i<NUM_SENSORES;i++) {
+    if (lecturas[i]==LOW) { r.mascara |= (1U<<i); suma+=PESOS[i]; }
+  }
+  if (!S1_A_LA_IZQUIERDA) suma=-suma;
+  bool valido=(n>0 && n<NUM_SENSORES);
+  r.error=valido ? (float)suma/n : NAN;
+  r.filtrado=errorFiltrado;
+  r.derivada=(valido && estado==SIGUIENDO) ? errorFiltrado-errorFiltradoAnterior : NAN;
+  r.izq=(int16_t)comandoIzq; r.der=(int16_t)comandoDer;
+  r.lado=(int8_t)ultimoLado; r.dir=(estado==BUSCANDO)?(int8_t)direccionBusqueda:0;
+  r.n=(uint8_t)n; r.est=(uint8_t)estado;
+  r.modo=(estado==DETENIDO || (estado==BUSCANDO && !enPulso) || faseAccion==FA_FRENO || faseAccion==FA_PAUSA_RETRO || faseAccion==FA_PAUSA_ADELANTE) ? 1 : 0;
+  if (!MOTORES_HABILITADOS) r.modo=2;
+  posReg=(posReg+1)%CAP_REG; if (cantReg<CAP_REG) ++cantReg;
+  if (faseAccion==FA_NINGUNA && MOTORES_HABILITADOS &&
+      (estado==SIGUIENDO || estado==TOLERANCIA || estado==CRUZANDO_COLOR || estado==GIRO)) {
+    if(cantRetro && (uint32_t)((uint32_t)ahora-historialRetro[(posRetro+CAP_RETRO-1)%CAP_RETRO].t)>50u) limpiarRetro();
+    historialRetro[posRetro]={(uint32_t)ahora,(int16_t)comandoIzq,(int16_t)comandoDer};
+    posRetro=(posRetro+1)%CAP_RETRO; if(cantRetro<CAP_RETRO) ++cantRetro;
+  } else if(faseAccion==FA_NINGUNA) limpiarRetro();
+}
+void congelarPerdida() {
+  memcpy(captura,historial,sizeof(historial));
+  posCap=posReg; cantCap=cantReg;
+}
+void volcarRegistro(bool dePerdida) {
+  if (estado!=DETENIDO || prearranque || frenoPendiente) {
+    Serial.println("DUMP: espere detenido y freno completado."); return;
+  }
+  modoLinea=false; modoRGB=false;
+  const Registro *datos=dePerdida?captura:historial;
+  uint16_t cantidad=dePerdida?cantCap:cantReg;
+  uint16_t pos=dePerdida?posCap:posReg;
+  Serial.printf("DUMP %s, muestras=%u, tolerancia actual=%lu ms, motivo=%u\n",dePerdida?"PERDIDA":"FINAL",(unsigned)cantidad,TIEMPO_TOLERANCIA_MS,(unsigned)motivoParo);
+  Serial.println("t_ms,dt_us,S1S2S3S4S5,N,e,ef,de,I,D,lado,busqueda,estado,modo");
+  for (uint16_t j=0;j<cantidad;j++) {
+    const Registro &r=datos[(pos+CAP_REG-cantidad+j)%CAP_REG];
+    Serial.printf("%lu,%lu,%d%d%d%d%d,%u,%.3f,%.3f,%.3f,%d,%d,%d,%d,%s,%s\n",
+      (unsigned long)r.t_ms,(unsigned long)r.dt_us,
+      !(r.mascara&1),!(r.mascara&2),!(r.mascara&4),!(r.mascara&8),!(r.mascara&16),
+      (unsigned)r.n,r.error,r.filtrado,r.derivada,(int)r.izq,(int)r.der,(int)r.lado,(int)r.dir,
+      NOMBRES_ESTADO[r.est],r.modo==0?"PWM":r.modo==1?"FRENO":"OFF");
+  }
+  Serial.println("FIN DUMP");
+}
+
+void volcarRGB() {
+  if (estado!=DETENIDO || prearranque || frenoPendiente) {
+    Serial.println("DUMP RGB: espere detenido y freno completado."); return;
+  }
+  modoRGB=false; modoLinea=false;
+  Serial.printf("DUMP RGB, muestras=%u total=%lu\n",(unsigned)cantRGB,totalRGB);
+  Serial.println("t_ms,C,R,G,B,color,rep,armado,estado_previo,IR_previo");
+  for (uint16_t j=0;j<cantRGB;++j) {
+    const RegistroRGB &r=historialRGB[(posRGB+CAP_RGB-cantRGB+j)%CAP_RGB];
+    Serial.printf("%lu,%u,%u,%u,%u,%s,%u,%s,%s,%d%d%d%d%d\n",
+      (unsigned long)r.t_ms,(unsigned)r.c,(unsigned)r.r,(unsigned)r.g,(unsigned)r.b,
+      nombreColorRGB((ColorRGB)r.color),(unsigned)r.rep,nombreColorRGB((ColorRGB)r.pendiente),NOMBRES_ESTADO[r.est],
+      !(r.mascaraIR&1),!(r.mascaraIR&2),!(r.mascaraIR&4),!(r.mascaraIR&8),!(r.mascaraIR&16));
+  }
+  Serial.println("FIN DUMP RGB");
+}
+
+// Acciones no bloqueantes. El estado permanece COLOR: no se rearma RGB
+// durante el freno, retroceso ni retorno. STOP sigue disponible.
+void frenoAccion() { comandoIzq=comandoDer=0; if(MOTORES_HABILITADOS) frenar(); }
+uint16_t anteriorRetro(uint16_t i) { return (i+CAP_RETRO-1)%CAP_RETRO; }
+uint16_t siguienteRetro(uint16_t i) { return (i+1)%CAP_RETRO; }
+bool prepararRetro(unsigned long ahora) {
+  if (!cantRetro || !MOTORES_HABILITADOS) return false;
+  anclaRetro=(uint32_t)ahora;
+  finRetroIndice=anteriorRetro(posRetro);
+  if((uint32_t)(anclaRetro-historialRetro[finRetroIndice].t)>50u) return false;
+  uint16_t i=finRetroIndice;
+  for(uint16_t j=0;j<cantRetro;++j) {
+    if ((uint32_t)(anclaRetro-historialRetro[i].t)>=RETRO_COLOR_MS) {
+      inicioRetroIndice=i; cursorRetro=finRetroIndice; return true;
+    }
+    i=anteriorRetro(i);
+  }
+  return false;
+}
+void reproducirRetro(unsigned long elapsed,bool inverso) {
+  // Buscar la orden vigente en el instante original; tiempos reales de los ciclos.
+  uint32_t edad=inverso?(uint32_t)elapsed:(uint32_t)(RETRO_COLOR_MS-elapsed);
+  if (inverso) {
+    while(cursorRetro!=inicioRetroIndice && (uint32_t)(anclaRetro-historialRetro[cursorRetro].t)<edad) cursorRetro=anteriorRetro(cursorRetro);
+  } else {
+    while(cursorRetro!=finRetroIndice && (uint32_t)(anclaRetro-historialRetro[siguienteRetro(cursorRetro)].t)>=edad)
+      cursorRetro=siguienteRetro(cursorRetro);
+  }
+  int signo=inverso?-1:1;
+  comandoIzq=signo*historialRetro[cursorRetro].izq;
+  comandoDer=signo*historialRetro[cursorRetro].der;
+  aplicarMotores();
+}
+void terminarAccion(unsigned long ahora, AccionColor a) {
+  ++accionesTerminadas[a]; faseAccion=FA_NINGUNA;
+  inicioCruce=ahora; muestrasFinColor=0; limpiarRetro();
+  reiniciarFiltro=true; bloqueoColor=true;
+}
+void iniciarAccionColor(unsigned long ahora) {
+  ++segmentosColor[colorCruce];
+  AccionColor a=accionesColor[colorCruce];
+  if(a==ACC_NINGUNA) return;
+  ++accionesIniciadas[a];
+  if(a==ACC_VELOCIDAD) {
+    aplicarPerfilVelocidad(!velocidadRapida); ++accionesTerminadas[a]; return;
+  }
+  inicioFaseAccion=ahora;
+  if(a==ACC_FRENO) { faseAccion=FA_FRENO; frenoAccion(); return; }
+  if(!prepararRetro(ahora)) {
+    resultadoCruce="SIN_HISTORIAL";
+    detenerPorSeguridad("retroceso requiere 3 s de historial continuo sin barrido",MOTIVO_RETROCESO); return;
+  }
+  faseAccion=FA_PAUSA_RETRO; frenoAccion();
+}
+bool atenderAccionColor(unsigned long ahora,int n) {
+  if(faseAccion==FA_NINGUNA) return false;
+  unsigned long dt=ahora-inicioFaseAccion;
+  if(faseAccion==FA_FRENO) {
+    if(dt>=FRENO_COLOR_MS) { terminarAccion(ahora,ACC_FRENO); return false; }
+    frenoAccion(); return true;
+  }
+  if(!rgbValido) {resultadoCruce="RGB_INVALIDO";detenerPorSeguridad("RGB invalido durante retroceso o retorno",MOTIVO_CRUCE_COLOR);return true;}
+  // Sensor delantero no mide la trayectoria en retroceso; conservar paro de todo negro.
+  if(n==NUM_SENSORES) {
+    if(!todoNegroActivo) {todoNegroActivo=true;inicioTodoNegroMs=ahora;}
+    else if(ahora-inicioTodoNegroMs>TIEMPO_TODO_NEGRO_MS) {
+      resultadoCruce="TODO_NEGRO"; detenerPorSeguridad("todo negro durante retroceso",MOTIVO_TODO_NEGRO);return true;
+    }
+  }
+  if(faseAccion==FA_PAUSA_RETRO) {
+    if(dt<PAUSA_SENTIDO_MS) {frenoAccion();return true;}
+    faseAccion=FA_RETRO;inicioFaseAccion=ahora;dt=0;
+  }
+  if(faseAccion==FA_RETRO) {
+    if(dt<RETRO_COLOR_MS) {reproducirRetro(dt,true);return true;}
+    faseAccion=FA_PAUSA_ADELANTE;inicioFaseAccion=ahora;frenoAccion();return true;
+  }
+  if(faseAccion==FA_PAUSA_ADELANTE) {
+    if(dt<PAUSA_SENTIDO_MS) {frenoAccion();return true;}
+    faseAccion=FA_RETORNO;inicioFaseAccion=ahora;cursorRetro=inicioRetroIndice;dt=0;
+  }
+  if(faseAccion==FA_RETORNO) {
+    if(dt<RETRO_COLOR_MS) {reproducirRetro(dt,false);return true;}
+    // No declarar cruzado solo por encontrar negro antes del segmento original.
+    faseAccion=FA_REENTRADA;inicioFaseAccion=ahora;dt=0;reiniciarFiltro=true;
+  }
+  if(faseAccion==FA_REENTRADA) {
+    if(n==0 && rgbValido) {terminarAccion(ahora,ACC_RETRO);return false;}
+    if(dt>=LIMITE_REENTRADA_MS || !rgbValido) {
+      resultadoCruce="RETORNO_FALLIDO";detenerPorSeguridad("no se recupero entrada del color tras retorno",MOTIVO_RETROCESO);return true;
+    }
+    if(n<NUM_SENSORES) seguirLinea(n); else {frenoAccion();return true;}
+    aplicarMotores();return true;
+  }
+  return true;
+}
+void imprimirContadores() {
+  Serial.printf("CONTADORES ROJO=%lu VERDE=%lu AZUL=%lu TOTAL=%lu\n",segmentosColor[1],segmentosColor[2],segmentosColor[3],segmentosColor[1]+segmentosColor[2]+segmentosColor[3]);
+  Serial.printf("ACCIONES ROJO=%s VERDE=%s AZUL=%s FASE=%s\n",NOMBRES_ACCION[accionesColor[1]],NOMBRES_ACCION[accionesColor[2]],NOMBRES_ACCION[accionesColor[3]],NOMBRES_FASE[faseAccion]);
+  Serial.printf("ACC_INICIO FRENO=%lu RETROCESO=%lu VELOCIDAD=%lu ACC_FIN FRENO=%lu RETROCESO=%lu VELOCIDAD=%lu\n",accionesIniciadas[1],accionesIniciadas[2],accionesIniciadas[3],accionesTerminadas[1],accionesTerminadas[2],accionesTerminadas[3]);
+  Serial.printf("VELOCIDADES=%ld/%ld NIVEL=%s PERFIL=%s\n",(long)velocidadBaja,(long)velocidadAlta,velocidadRapida?"ALTA":"BAJA",perfilesVelocidad?"ON":"OFF");
+}
+void limpiarEstadisticas() {
+  memset(segmentosColor,0,sizeof(segmentosColor)); memset(accionesIniciadas,0,sizeof(accionesIniciadas)); memset(accionesTerminadas,0,sizeof(accionesTerminadas)); limpiarRetro();
+  muestrasSinLineaDiag = 0;
+  ciclos = dtMax = dtLargos = ultimoCicloMedido = 0;
+  perdidas = recuperadas = busquedas = 0;
+  recIntentos = recRechazos = recConfirmadas = 0;
+  giros=girosCentro=girosOpuesto=girosBusqueda=girosLimite=girosColor=0;
+  memset(mascarasIR,0,sizeof(mascarasIR));
+  anticipaciones = cruces = crucesCompletos = 0;
+  muestrasFinColor=0; rechazosFinColor=recaidasColor=anticipacionesExpiradas=0;
+  ultimaLatenciaColor=ultimaDuracionColor=ultimoFinColor=0;
+  irUtilCruce=irCentroCruce=irLateralCruce=0; primeraIRCruce=-1;
+  resultadoCruce="NINGUNO"; ultimaMascaraUtil=mascaraEntradaCruce=mascaraSalidaCruce=0;
+  ultimoIRUtilMs=edadIREntrada=0;
+  observarFinColor=ultimoCruceCompleto=false; ultimoColorCruzado=COLOR_NINGUNO;
+  sumaDt = 0; hayCicloPrevio = false;
+  posReg=cantReg=posCap=cantCap=0;
+  inicioRegistro=millis(); previoUsValido=false; intervaloUs=0;
+  inicioRegistroRGB=inicioRegistro; posRGB=cantRGB=0; totalRGB=0;
+  for(int i=0;i<4;++i) { muestrasRGB[i]=0; maxRepRGB[i]=0; }
+  maxTiempoRGBus=maxDtRealUs=0;
+  intInicioRGB=interrupcionesRGB; fallosInicioRGB=fallosRGB;
+}
+void infoLocal() {
+  imprimirContadores();
+  Serial.printf("VENTANA=%lu ms CRUCE=%lu ms PWM_CRUCE=%ld anticipaciones=%lu cruces=%lu completos=%lu\n", VENTANA_COLOR_MS,LIMITE_CRUCE_MS,(long)PWM_CRUCE,anticipaciones,cruces,crucesCompletos);
+  Serial.printf("FINCOLOR=%u rechazosFin=%lu recaidas50ms=%lu expiradas=%lu ultimoColor=%s latencia_ms=%lu duracion_ms=%lu ultimoCompleto=%u\n",
+    (unsigned)MUESTRAS_FIN_COLOR,rechazosFinColor,recaidasColor,anticipacionesExpiradas,
+    nombreColorRGB(ultimoColorCruzado),ultimaLatenciaColor,ultimaDuracionColor,(unsigned)ultimoCruceCompleto);
+  Serial.printf("CRUCEBAL=%ld SALIDACOLOR=%s irUtil=%lu irCentro=%lu irLateral=%lu primeraIR_ms=%ld resultado=%s\n",
+    (long)balanceCruce,salidaCentradaColor?"ON":"OFF",irUtilCruce,irCentroCruce,irLateralCruce,primeraIRCruce,resultadoCruce);
+  Serial.printf("IRentrada=%d%d%d%d%d edadIR_ms=%lu IRsalida=%d%d%d%d%d\n",
+    !(mascaraEntradaCruce&1),!(mascaraEntradaCruce&2),!(mascaraEntradaCruce&4),!(mascaraEntradaCruce&8),!(mascaraEntradaCruce&16),edadIREntrada,
+    !(mascaraSalidaCruce&1),!(mascaraSalidaCruce&2),!(mascaraSalidaCruce&4),!(mascaraSalidaCruce&8),!(mascaraSalidaCruce&16));
+  Serial.printf("RGBVERDE=%lu MARGEN_VERDE=%lu pp\n", (unsigned long)PORCENTAJE_VERDE, (unsigned long)MARGEN_VERDE);
+  Serial.printf("RGBFIRMA=%s (G>=37%%, G-R>=10 pp, G>=B)\n",firmaVerde?"ON":"OFF");
+  Serial.printf("RGBROJO=%s R>=%lu%% R-G>=%lu pp R-B>=%lu pp\n",firmaRoja?"ON":"OFF",
+    (unsigned long)umbralFirmaRoja,(unsigned long)margenRojoVerde,(unsigned long)margenRojoAzul);
+  imprimirRGB();
+  Serial.printf("RGB_MODO=%s muestras=%lu ninguno=%lu rojo=%lu verde=%lu azul=%lu maxRepR=%u maxRepG=%u maxRepB=%u INT_desde_inicio=%lu fallos_desde_inicio=%lu maxRGB_us=%lu maxDt_us=%lu REG_RGB=%u\n",
+    rgbHabilitado?"ON":"OFF",totalRGB,muestrasRGB[0],muestrasRGB[1],muestrasRGB[2],muestrasRGB[3],
+    (unsigned)maxRepRGB[1],(unsigned)maxRepRGB[2],(unsigned)maxRepRGB[3],
+    interrupcionesRGB-intInicioRGB,fallosRGB-fallosInicioRGB,(unsigned long)maxTiempoRGBus,(unsigned long)maxDtRealUs,(unsigned)cantRGB);
+  Serial.printf("TOL=%lu ms MEMORIA=%s TRACE=%s REG=%u CAP=%u\n",TIEMPO_TOLERANCIA_MS,conservarMemoria?"ON":"OFF",traza?"ON":"OFF",(unsigned)cantReg,(unsigned)cantCap);
+  Serial.printf("PWM=%ld KP=%.1f KD=%.1f ALFA=%.2f RED=%.2f\n", (long)PWM_BASE, KP, KD, ALFA_FILTRO, REDUCCION_EN_CURVA);
+  Serial.printf("BUSPWM=%ld PULSO=%lu ms LIMITE_MOTOR=%ld\n", (long)PWM_BUSQUEDA, PULSO_MS, (long)PWM_LIMITE_MOTOR);
+  Serial.printf("REC=%s intentos=%lu rechazos=%lu confirmadas=%lu asentamiento=%lu ms muestras=%u\n",
+    verificarRecuperacion?"ON":"OFF",recIntentos,recRechazos,recConfirmadas,ASENTAMIENTO_MS,(unsigned)MUESTRAS_RECUP);
+  Serial.printf("GIRO=%s GIROPWM=%ld GIROINT=%ld giros=%lu centro=%lu opuesto=%lu aBusqueda=%lu limite=%lu color=%lu\n",
+    giroHabilitado?"ON":"OFF",(long)PWM_GIRO,(long)PWM_INTERIOR_GIRO,giros,girosCentro,girosOpuesto,girosBusqueda,girosLimite,girosColor);
+  Serial.printf("DIAG=%s muestras_sin_linea=%u umbral=%u\n", diagnosticoIR?"ON":"OFF", (unsigned)muestrasSinLineaDiag, (unsigned)MUESTRAS_DIAG_IR);
+  Serial.print("IR_HIST (mascara:S1..S5, ciclos): ");
+  for (int m=0;m<32;++m) if (mascarasIR[m]) Serial.printf("%d%d%d%d%d:%lu ",!(m&1),!(m&2),!(m&4),!(m&8),!(m&16),mascarasIR[m]);
+  Serial.println();
+  Serial.printf("ESTADO=%s motivo=%u ciclos=%lu dtMedio=%.3f ms dtMax=%lu ms dt>5=%lu perdidas=%lu recuperadas=%lu busquedas=%lu\n",
+    NOMBRES_ESTADO[estado], (unsigned)motivoParo, ciclos, ciclos>1 ? (double)sumaDt/(ciclos-1):0.0, dtMax, dtLargos, perdidas, recuperadas, busquedas);
+}
+void pedirInicio(unsigned long segundos) {
+  if (estado != DETENIDO || prearranque || frenoPendiente) { Serial.println("START rechazado: espere detenido."); return; }
+  modoLinea = false; modoRGB = false; prearranque = true; inicioCuenta = millis(); duracionCuenta = segundos*1000UL;
+  Serial.printf("Inicio en %lu s. STOP o BOOT para cancelar.\n", segundos);
+}
+void pararLocal() {
+  prearranque = false; modoLinea = false; modoRGB = false; detenerMarcha();
+}
+// Devuelve true si el comando corresponde a la sintonizacion (incluso si es invalido).
+bool atenderAjustePD(const char *cmd) {
+  const bool reset = !strcmp(cmd,"PD RESET");
+  const bool pwm = !strncmp(cmd,"PWM ",4), bus = !strncmp(cmd,"BUSPWM ",7);
+  const bool pulso = !strncmp(cmd,"PULSO ",6);
+  const bool kp = !strncmp(cmd,"KP ",3), kd = !strncmp(cmd,"KD ",3);
+  const bool alfa = !strncmp(cmd,"ALFA ",5), red = !strncmp(cmd,"RED ",4);
+  if (!(reset || pwm || bus || pulso || kp || kd || alfa || red)) return false;
+  if (estado!=DETENIDO || prearranque || frenoPendiente) {
+    Serial.println("Primero STOP y espere el freno."); return true;
+  }
+  if (reset) {
+    PWM_BASE=PWM_BASE_ORIGINAL; KP=0.6*PWM_BASE_ORIGINAL; KD=2.0*PWM_BASE_ORIGINAL;
+    ALFA_FILTRO=0.2; REDUCCION_EN_CURVA=0.3;
+    PWM_BUSQUEDA=(int32_t)(0.75*PWM_BASE_ORIGINAL); PULSO_MS=80; TIEMPO_TOLERANCIA_MS=100;
+    Serial.println("PD RESET: valores originales restaurados.");
+  } else {
+    const char *p = strchr(cmd,' ')+1; char *fin;
+    if (pwm || bus || pulso) {
+      long v=strtol(p,&fin,10);
+      long minimo=pulso?30:180, maximo=pulso?100:PWM_LIMITE_MOTOR;
+      if (fin==p || *fin || v<minimo || v>maximo) {
+        Serial.printf("Rango entero: %ld..%ld\n",minimo,maximo); return true;
+      }
+      if (pwm) PWM_BASE=(int32_t)v;
+      else if (bus) PWM_BUSQUEDA=(int32_t)v;
+      else PULSO_MS=(unsigned long)v;
+    } else {
+      float v=strtof(p,&fin);
+      float minimo=alfa?0.05f:0.0f;
+      float maximo=kp?600.0f:kd?1600.0f:alfa?1.0f:0.8f;
+      if (fin==p || *fin || !std::isfinite(v) || v<minimo || v>maximo) {
+        Serial.printf("Rango decimal: %.2f..%.2f (use punto)\n",minimo,maximo); return true;
+      }
+      if (kp) KP=v; else if (kd) KD=v; else if (alfa) ALFA_FILTRO=v; else REDUCCION_EN_CURVA=v;
+    }
+  }
+  reiniciarFiltro=true;
+  Serial.printf("PWM=%ld KP=%.1f KD=%.1f ALFA=%.2f RED=%.2f BUSPWM=%ld PULSO=%lu TOL=%lu\n",
+    (long)PWM_BASE,KP,KD,ALFA_FILTRO,REDUCCION_EN_CURVA,(long)PWM_BUSQUEDA,PULSO_MS,TIEMPO_TOLERANCIA_MS);
+  return true;
+}
+
+void atenderComandoLocal(const char *cmd) {
+  if (!strcmp(cmd,"CONTADORES")) { imprimirContadores();return; }
+  if (!strncmp(cmd,"ACCION ",7) || !strncmp(cmd,"VELOCIDADES ",12)) {
+    if(estado!=DETENIDO || prearranque || frenoPendiente) {Serial.println("ERROR: configuracion solo con STOP y freno completo.");return;}
+    if(!strncmp(cmd,"ACCION ",7)) {
+      char color[12],accion[14],extra; int c=0,a=-1;
+      if(sscanf(cmd+7,"%11s %13s %c",color,accion,&extra)!=2) {Serial.println("Use ACCION ROJO|VERDE|AZUL FRENO|RETROCESO|VELOCIDAD|NINGUNA");return;}
+      for(int i=1;i<=3;++i) if(!strcmp(color,nombreColorRGB((ColorRGB)i))) c=i;
+      for(int i=0;i<=3;++i) if(!strcmp(accion,NOMBRES_ACCION[i])) a=i;
+      if(!c || a<0 || (a==ACC_VELOCIDAD && !perfilesVelocidad)) {Serial.println("ACCION invalida; configure VELOCIDADES primero si corresponde.");return;}
+      accionesColor[c]=(AccionColor)a;
+    } else {
+      long baja,alta;char extra;
+      if(sscanf(cmd+12,"%ld %ld %c",&baja,&alta,&extra)!=2 || baja<180 || alta<=baja || alta>PWM_LIMITE_MOTOR) {Serial.println("Use VELOCIDADES baja alta (180..548, baja<alta)");return;}
+      // Mantener relaciones de las ganancias y PWM de cruce del ajuste actual.
+      kpPorPWM=KP/PWM_BASE;kdPorPWM=KD/PWM_BASE;crucePorPWM=(float)PWM_CRUCE/PWM_BASE;
+      velocidadBaja=(int32_t)baja;velocidadAlta=(int32_t)alta;perfilesVelocidad=true;
+      aplicarPerfilVelocidad(false);
+    }
+    imprimirContadores();return;
+  }
+  if (atenderAjustePD(cmd)) {
+    if(perfilesVelocidad && estado==DETENIDO && !prearranque && !frenoPendiente) {kpPorPWM=KP/PWM_BASE;kdPorPWM=KD/PWM_BASE;}
+    return;
+  }
+  if (!strcmp(cmd,"DIAG ON") || !strcmp(cmd,"DIAG OFF")) {
+    if (estado!=DETENIDO || prearranque || frenoPendiente) { Serial.println("Primero STOP y espere el freno."); return; }
+    diagnosticoIR=!strcmp(cmd,"DIAG ON");
+    muestrasSinLineaDiag=0;
+    Serial.printf("DIAG=%s (primera perdida IR de 3 ciclos)\n", diagnosticoIR?"ON":"OFF");
+    return;
+  }
+  if (!strcmp(cmd,"GIRO ON") || !strcmp(cmd,"GIRO OFF") || !strncmp(cmd,"GIROPWM ",8) || !strncmp(cmd,"GIROINT ",8)) {
+    if (estado!=DETENIDO || prearranque || frenoPendiente) { Serial.println("Primero STOP y espere el freno."); return; }
+    if (!strcmp(cmd,"GIRO ON") || !strcmp(cmd,"GIRO OFF")) giroHabilitado=!strcmp(cmd,"GIRO ON");
+    else {
+      bool interior=!strncmp(cmd,"GIROINT ",8); char *fin; long v=strtol(cmd+8,&fin,10);
+      if (fin==cmd+8 || *fin || v<(interior?0:180) || v>(interior?PWM_GIRO:PWM_LIMITE_MOTOR) || (!interior && v<PWM_INTERIOR_GIRO)) {
+        Serial.println("GIROPWM 180..548; GIROINT 0..GIROPWM; exterior >= interior."); return;
+      }
+      if (interior) PWM_INTERIOR_GIRO=(int32_t)v; else PWM_GIRO=(int32_t)v;
+    }
+    Serial.printf("GIRO=%s GIROPWM=%ld GIROINT=%ld\n",giroHabilitado?"ON":"OFF",(long)PWM_GIRO,(long)PWM_INTERIOR_GIRO); return;
+  }
+  if (!strcmp(cmd,"REC ON") || !strcmp(cmd,"REC OFF")) {
+    if (estado!=DETENIDO || prearranque || frenoPendiente) { Serial.println("Primero STOP y espere el freno."); return; }
+    verificarRecuperacion=!strcmp(cmd,"REC ON");
+    Serial.printf("REC=%s\n",verificarRecuperacion?"ON":"OFF"); return;
+  }
+  if (!strcmp(cmd,"STOP")) { pararLocal(); return; }
+  if (!strcmp(cmd,"START")) { pedirInicio(10); return; }
+  if (!strncmp(cmd,"START ",6)) {
+    char *fin; long n = strtol(cmd+6,&fin,10);
+    if (fin==cmd+6 || *fin || n<1 || n>60) Serial.println("Use START 1..60");
+    else pedirInicio((unsigned long)n);
+    return;
+  }
+  if (!strcmp(cmd,"INFO")) { if (estado==DETENIDO && !prearranque) infoLocal(); else Serial.println("INFO disponible detenido."); return; }
+  if (!strcmp(cmd,"RGB ON") || !strcmp(cmd,"RGB OFF")) {
+    if (estado!=DETENIDO || prearranque || frenoPendiente) { Serial.println("Primero STOP y espere el freno."); return; }
+    modoRGB=false; modoLinea=false;
+    bool activar=!strcmp(cmd,"RGB ON");
+    if (activar && rgbHabilitado && rgbIniciado) { Serial.println("RGB ON"); return; }
+    if (!activar && !rgbHabilitado) { Serial.println("RGB OFF (solo prueba negra)"); return; }
+    detachInterrupt(digitalPinToInterrupt(PIN_INT_RGB));
+    if (!activar && rgbIniciado && !escribirRGB(REG_ENABLE,0))
+      Serial.println("Aviso: no se pudo apagar APDS; lectura e interrupcion locales deshabilitadas.");
+    avisoRGB=false; invalidarRGB(); reiniciarAnticipacion();
+    rgbHabilitado=activar;
+    if (activar) {
+      rgbIniciado=iniciarRGB();
+      if (!rgbIniciado) { detachInterrupt(digitalPinToInterrupt(PIN_INT_RGB)); Serial.println("ERROR RGB: START bloqueado."); }
+      else Serial.println("RGB ON: espere datos validos.");
+    } else { rgbIniciado=false; Serial.println("RGB OFF (solo prueba negra)"); }
+    return;
+  }
+  if (!strncmp(cmd,"CRUCEBAL ",9) || !strcmp(cmd,"SALIDACOLOR ON") || !strcmp(cmd,"SALIDACOLOR OFF")) {
+    if (estado!=DETENIDO || prearranque || frenoPendiente) { Serial.println("Primero STOP y espere el freno."); return; }
+    if (!strncmp(cmd,"CRUCEBAL ",9)) {
+      const char *p=cmd+9; char *fin; long v=strtol(p,&fin,10);
+      if (fin==p || *fin || v<-80 || v>80) { Serial.println("Use CRUCEBAL -80..80"); return; }
+      balanceCruce=(int32_t)v;
+    } else salidaCentradaColor=!strcmp(cmd,"SALIDACOLOR ON");
+    Serial.printf("CRUCEBAL=%ld SALIDACOLOR=%s\n",(long)balanceCruce,salidaCentradaColor?"ON":"OFF"); return;
+  }
+  if (!strncmp(cmd,"CRUCEPWM ",9) || !strncmp(cmd,"FINCOLOR ",9)) {
+    if (estado!=DETENIDO || prearranque || frenoPendiente) { Serial.println("Primero STOP y espere el freno."); return; }
+    bool esPWM=!strncmp(cmd,"CRUCEPWM ",9);
+    const char *p=cmd+9; char *fin; long v=strtol(p,&fin,10);
+    if (fin==p || *fin || v<(esPWM?180:1) || v>(esPWM?PWM_LIMITE_MOTOR:5)) {
+      Serial.println("Use CRUCEPWM 180..548 o FINCOLOR 1..5"); return;
+    }
+    if(esPWM) {PWM_CRUCE=(int32_t)v; if(perfilesVelocidad) crucePorPWM=(float)PWM_CRUCE/PWM_BASE;} else MUESTRAS_FIN_COLOR=(uint8_t)v;
+    Serial.printf("PWM_CRUCE=%ld FINCOLOR=%u\n",(long)PWM_CRUCE,(unsigned)MUESTRAS_FIN_COLOR); return;
+  }
+  if (!strcmp(cmd,"RGBROJO OFF") || !strncmp(cmd,"RGBROJO ",8)) {
+    if (estado!=DETENIDO || prearranque || frenoPendiente) { Serial.println("Primero STOP y espere el freno."); return; }
+    if (!strcmp(cmd,"RGBROJO OFF")) firmaRoja=false;
+    else {
+      const char *p=cmd+8; char *fin;
+      long u=strtol(p,&fin,10);
+      if (fin==p || *fin!=' ') { Serial.println("Use RGBROJO 35..45 3..20 2..15 u OFF"); return; }
+      p=fin; long mg=strtol(p,&fin,10);
+      if (fin==p || *fin!=' ') { Serial.println("Use RGBROJO 35..45 3..20 2..15 u OFF"); return; }
+      p=fin; long mb=strtol(p,&fin,10);
+      if (fin==p || *fin || u<35 || u>45 || mg<3 || mg>20 || mb<2 || mb>15) {
+        Serial.println("Use RGBROJO 35..45 3..20 2..15 u OFF"); return;
+      }
+      umbralFirmaRoja=(uint32_t)u; margenRojoVerde=(uint32_t)mg; margenRojoAzul=(uint32_t)mb;
+      firmaRoja=true;
+    }
+    invalidarRGB(); reiniciarAnticipacion();
+    Serial.printf("RGBROJO=%s R>=%lu%% R-G>=%lu pp R-B>=%lu pp\n",firmaRoja?"ON":"OFF",
+      (unsigned long)umbralFirmaRoja,(unsigned long)margenRojoVerde,(unsigned long)margenRojoAzul);
+    return;
+  }
+  if (!strcmp(cmd,"RGBFIRMA ON") || !strcmp(cmd,"RGBFIRMA OFF")) {
+    if (estado!=DETENIDO || prearranque || frenoPendiente) { Serial.println("Primero STOP y espere el freno."); return; }
+    firmaVerde=!strcmp(cmd,"RGBFIRMA ON");
+    invalidarRGB(); reiniciarAnticipacion();
+    Serial.printf("RGBFIRMA=%s\n",firmaVerde?"ON":"OFF"); return;
+  }
+  if (!strncmp(cmd,"RGBVERDE ",9)) {
+    if (estado!=DETENIDO || prearranque || frenoPendiente) { Serial.println("Primero STOP y espere el freno."); return; }
+    const char *p=cmd+9; char *fin;
+    long umbral=strtol(p,&fin,10);
+    if (fin==p || *fin!=' ') { Serial.println("Use RGBVERDE 38..45 1..8 (porcentaje y margen en pp)"); return; }
+    p=fin; long margen=strtol(p,&fin,10);
+    if (fin==p || *fin || umbral<38 || umbral>45 || margen<1 || margen>8) {
+      Serial.println("Use RGBVERDE 38..45 1..8 (porcentaje y margen en pp)"); return;
+    }
+    PORCENTAJE_VERDE=(uint32_t)umbral; MARGEN_VERDE=(uint32_t)margen;
+    invalidarRGB(); reiniciarAnticipacion();
+    Serial.printf("RGBVERDE=%lu MARGEN_VERDE=%lu pp\n",(unsigned long)PORCENTAJE_VERDE,(unsigned long)MARGEN_VERDE);
+    return;
+  }
+  if (!strcmp(cmd,"DUMP RGB")) { volcarRGB(); return; }
+  if (!strcmp(cmd,"RGB")) { if (!rgbHabilitado) { Serial.println("RGB OFF; use RGB ON."); return; } if (estado==DETENIDO && !prearranque && !frenoPendiente) { modoRGB=true; modoLinea=false; } else Serial.println("Primero STOP."); return; }
+  if (!strncmp(cmd,"CRUCE ",6) || !strncmp(cmd,"VENTANA ",8)) {
+    if (estado!=DETENIDO || prearranque || frenoPendiente) { Serial.println("Primero STOP y espere el freno."); return; }
+    bool esCruce = !strncmp(cmd,"CRUCE ",6);
+    const char *p = cmd+(esCruce?6:8); char *fin; long n=strtol(p,&fin,10);
+    if (fin==p || *fin || n<(esCruce?100:50) || n>(esCruce?1500:600)) { Serial.println("Use CRUCE 100..1500 o VENTANA 50..600 (ms)"); return; }
+    if (esCruce) LIMITE_CRUCE_MS=n; else VENTANA_COLOR_MS=n;
+    Serial.printf("VENTANA=%lu CRUCE=%lu ms\n",VENTANA_COLOR_MS,LIMITE_CRUCE_MS); return;
+  }
+  if (!strcmp(cmd,"LINEA")) { if (estado==DETENIDO && !prearranque && !frenoPendiente) { modoLinea=true; modoRGB=false; } else Serial.println("Primero STOP."); return; }
+  if (!strcmp(cmd,"TRACE ON")) { traza=true; return; }
+  if (!strcmp(cmd,"TRACE OFF")) { traza=false; return; }
+  if (!strcmp(cmd,"DUMP")) { volcarRegistro(false); return; }
+  if (!strcmp(cmd,"DUMP PERDIDA")) { volcarRegistro(true); return; }
+  if (!strncmp(cmd,"TOL ",4)) {
+    if (estado!=DETENIDO || prearranque || frenoPendiente) { Serial.println("Primero STOP y espere el freno."); return; }
+    char *fin; long n=strtol(cmd+4,&fin,10);
+    if (fin==cmd+4 || *fin || n<50 || n>200) { Serial.println("Use TOL 50..200 (ms)"); return; }
+    TIEMPO_TOLERANCIA_MS=(unsigned long)n;
+    Serial.printf("TOL=%lu ms\n",TIEMPO_TOLERANCIA_MS); return;
+  }
+  if (!strcmp(cmd,"MEMORIA ON") || !strcmp(cmd,"MEMORIA OFF")) {
+    if (estado!=DETENIDO || prearranque || frenoPendiente) { Serial.println("Primero STOP y espere el freno."); return; }
+    conservarMemoria=!strcmp(cmd,"MEMORIA ON");
+    Serial.printf("MEMORIA=%s\n",conservarMemoria?"ON":"OFF"); return;
+  }
+  if (!strcmp(cmd,"HELP")) { Serial.println("START [1..60], STOP, LINEA, RGB, RGB ON/OFF, RGBVERDE 38..45 1..8, RGBFIRMA ON/OFF, RGBROJO 35..45 3..20 2..15 / OFF, DUMP RGB, INFO, CRUCE 100..1500, VENTANA 50..600, CRUCEPWM 180..548, FINCOLOR 1..5, CRUCEBAL -80..80, SALIDACOLOR ON/OFF, ACCION color accion, VELOCIDADES baja alta, CONTADORES, TRACE ON/OFF, TOL 50..200, MEMORIA ON/OFF, DUMP, DUMP PERDIDA, PWM 180..548, KP 0..600, KD 0..1600, ALFA 0.05..1, RED 0..0.8, BUSPWM 180..548, PULSO 30..100, PD RESET (valores V2), REC ON/OFF, GIRO ON/OFF, GIROPWM 180..548, GIROINT 0..GIROPWM, DIAG ON/OFF, HELP. BOOT: inicio 3 s / paro."); return; }
+  Serial.println("Comando desconocido. HELP");
+}
+void revisarInterfazLocal() {
+  unsigned long ahora=millis();
+  int b=digitalRead(PIN_BOOT);
+  if (b!=bootCrudo) { bootCrudo=b; cambioBoot=ahora; }
+  if (b!=bootEstable && ahora-cambioBoot>=30) {
+    bootEstable=b;
+    if (b==LOW) {
+      if (estado!=DETENIDO || prearranque) pararLocal();
+      else pedirInicio(3);
+    }
+  }
+  // Limitar los caracteres procesados por vuelta para no monopolizar el loop.
+  for (int i=0;i<24 && Serial.available();++i) {
+    int c=Serial.read(); if (c<0) break;
+    if (c=='\r') continue;
+    if (c=='\n') {
+      if (!desborde && longitudEntrada) { entrada[longitudEntrada]=0; atenderComandoLocal(entrada); }
+      longitudEntrada=0; desborde=false;
+    } else if (!desborde) {
+      if (longitudEntrada+1<sizeof(entrada)) entrada[longitudEntrada++]=(char)c;
+      else desborde=true;
+    }
+  }
+  ahora=millis();
+  if (prearranque && ahora-inicioCuenta>=duracionCuenta) {
+    prearranque=false;
+    if (iniciarMarcha()) limpiarEstadisticas();
+    else Serial.println("INICIO rechazado: verifique linea negra y RGB.");
+  }
+  if (modoRGB && estado==DETENIDO && ahora-ultimaLinea>=200) { ultimaLinea=ahora; imprimirRGB(); }
+  if (modoLinea && estado==DETENIDO && ahora-ultimaLinea>=200) {
+    ultimaLinea=ahora; int n=leerSensores();
+    Serial.printf("S=%d%d%d%d%d N=%d STBY=0\n",lecturas[0],lecturas[1],lecturas[2],lecturas[3],lecturas[4],n);
+  }
+}
+
+// =============================================================
+// setup() y loop()
+// =============================================================
+void detenerConError(const char *mensaje) {
+  Serial.println(mensaje);
+  while (true) {
+    delay(1000);
+  }
+}
+
+void setup() {
+  Serial.begin(115200);
+  delay(200);
+  Serial.println();
+  Serial.println("=== LF6 V10.4 - balance y salida centrada de color, sin Raspberry ===");
+
+  pinMode(PIN_AIN1, OUTPUT);
+  pinMode(PIN_AIN2, OUTPUT);
+  pinMode(PIN_BIN1, OUTPUT);
+  pinMode(PIN_BIN2, OUTPUT);
+  pinMode(PIN_STBY, OUTPUT);
+  digitalWrite(PIN_STBY, LOW);
+  pinMode(PIN_LED, OUTPUT);
+  digitalWrite(PIN_LED, LOW);
+  for (int i = 0; i < NUM_SENSORES; i++) pinMode(PINES_SENSORES[i], INPUT);
+
+  if (!ledcAttach(PIN_PWMA, FRECUENCIA_PWM, RESOLUCION_PWM) ||
+      !ledcAttach(PIN_PWMB, FRECUENCIA_PWM, RESOLUCION_PWM)) {
+    detenerConError("ERROR: no se pudo configurar el PWM.");
+  }
+  soltar();
+
+  pinMode(PIN_BOOT, INPUT_PULLUP);
+  bootCrudo=bootEstable=digitalRead(PIN_BOOT); cambioBoot=millis();
+
+  Serial.print("PWM_BASE = ");
+  Serial.println(PWM_BASE);
+  if (PWM_LIMITE_MOTOR > PWM_TOPE_SEGURIDAD) {
+    detenerConError("ERROR: PWM_BASE supera el tope de seguridad. Revise VOLTAJE_MOTOR.");
+  }
+
+
+  rgbIniciado = iniciarRGB();
+  if (!rgbIniciado) Serial.println("ERROR RGB: revise conexion; START bloqueado.");
+  Serial.println("HELP para comandos. START 3 o BOOT para iniciar.");
+}
+
+void loop() {
+  completarFreno();
+  revisarInterfazLocal();
+  if (rgbHabilitado) {
+    uint32_t tRGB=micros();
+    actualizarRGB();
+    uint32_t durRGB=(uint32_t)(micros()-tRGB);
+    if (estado!=DETENIDO && durRGB>maxTiempoRGBus) maxTiempoRGBus=durRGB;
+  }
+  actualizarLed();
+
+  if (estado == DETENIDO) return;
+
+  unsigned long ahora = millis();
+  if (ahora - ultimoInstanteControlMs < PERIODO_CONTROL_MS) return;
+  ultimoInstanteControlMs = ahora;
+  if (hayCicloPrevio) {
+    unsigned long dt=ahora-ultimoCicloMedido;
+    sumaDt+=dt; if (dt>dtMax) dtMax=dt; if (dt>PERIODO_CONTROL_MS) ++dtLargos;
+  }
+  ultimoCicloMedido=ahora; hayCicloPrevio=true; ++ciclos;
+  uint32_t us=micros();
+  intervaloUs=previoUsValido?(uint32_t)(us-previoUs):0;
+  previoUs=us; previoUsValido=true;
+  if (intervaloUs>maxDtRealUs) maxDtRealUs=intervaloUs;
+  bool inicioBusquedaEsteCiclo=false;
+
+  int numNegros = leerSensores();
+  uint8_t mascaraActual=0;
+  for (int i=0;i<NUM_SENSORES;++i) if (lecturas[i]==LOW) mascaraActual|=(1U<<i);
+  ++mascarasIR[mascaraActual];
+  if (numNegros>0 && numNegros<NUM_SENSORES) {
+    ultimaMascaraUtil=mascaraActual; ultimoIRUtilMs=ahora;
+  }
+  // Medir si reaparece una perdida inmediatamente despues de declarar cruce completo.
+  if (observarFinColor) {
+    if (ahora-ultimoFinColor>VIGILANCIA_FIN_COLOR_MS) observarFinColor=false;
+    else if (numNegros==0) { ++recaidasColor; observarFinColor=false; }
+  }
+
+  // Diagnostico: detener antes del barrido y conservar la evidencia original.
+  // Solo disponible con RGB, GIRO y REC desactivados (ver iniciarMarcha).
+  if (diagnosticoIR) {
+    if (numNegros == 0) {
+      if (muestrasSinLineaDiag < MUESTRAS_DIAG_IR) ++muestrasSinLineaDiag;
+      if (muestrasSinLineaDiag >= MUESTRAS_DIAG_IR) {
+        if (estado == SIGUIENDO) ++perdidas;
+        comandoIzq = comandoDer = 0;
+        detenerPorSeguridad("DIAG: primera perdida IR sostenida", MOTIVO_DIAG_IR);
+        registrarCiclo(ahora,numNegros);
+        congelarPerdida();
+        return;
+      }
+    } else muestrasSinLineaDiag = 0;
+  }
+  if (numNegros != NUM_SENSORES) todoNegroActivo = false;
+
+  if (colorPendiente != COLOR_NINGUNO && ahora - inicioAnticipacion > VENTANA_COLOR_MS) {
+    ++anticipacionesExpiradas;
+    colorPendiente = COLOR_NINGUNO;
+  }
+
+  // Cruce tiene prioridad sobre GIRO. Nunca entrar desde un barrido.
+  if (numNegros == 0 && (estado == SIGUIENDO || estado == TOLERANCIA || estado == GIRO) &&
+      colorPendiente != COLOR_NINGUNO && rgbValido) {
+    if (estado == SIGUIENDO || (estado==GIRO && !giroSinLinea)) ++perdidas;
+    if (estado==GIRO) { ++girosColor; giroSinLinea=false; giroEnPausa=true; finGiroMs=ahora; }
+    estado = CRUZANDO_COLOR; inicioCruce = ahora; ++cruces;
+    colorCruce = colorPendiente; colorPendiente = COLOR_NINGUNO;
+    muestrasFinColor=0; ultimoColorCruzado=colorCruce;
+    irUtilCruce=irCentroCruce=irLateralCruce=0; primeraIRCruce=-1;
+    resultadoCruce="EN_CURSO"; mascaraEntradaCruce=ultimaMascaraUtil;
+    edadIREntrada=ultimaMascaraUtil?ahora-ultimoIRUtilMs:0; mascaraSalidaCruce=0;
+    ultimaLatenciaColor=ahora-inicioAnticipacion;
+    ultimaDuracionColor=0; ultimoCruceCompleto=false;
+    if (traza) Serial.printf("CRUCE %s inicio\n", nombreColorRGB(colorCruce));
+    iniciarAccionColor(ahora);
+    if(estado==DETENIDO) {registrarCiclo(ahora,numNegros);congelarPerdida();return;}
+  }
+  if (estado == CRUZANDO_COLOR) {
+    if(atenderAccionColor(ahora,numNegros)) {registrarCiclo(ahora,numNegros); if(estado==DETENIDO) congelarPerdida(); return;}
+    // Mantener tambien la proteccion original de todo negro.
+    if (numNegros == NUM_SENSORES) {
+      if (!todoNegroActivo) { todoNegroActivo = true; inicioTodoNegroMs = ahora; }
+      else if (ahora - inicioTodoNegroMs > TIEMPO_TODO_NEGRO_MS) {
+        resultadoCruce="TODO_NEGRO";
+        detenerPorSeguridad("todos los sensores en negro durante cruce", MOTIVO_TODO_NEGRO);
+        registrarCiclo(ahora,numNegros); congelarPerdida(); return;
+      }
+    }
+    // Solo recuperacion de una linea util (no 00000). Limite tambien ante todo negro.
+    if (!rgbValido || ahora - inicioCruce >= LIMITE_CRUCE_MS) {
+      resultadoCruce=!rgbValido?"RGB_INVALIDO":"TIEMPO";
+      detenerPorSeguridad("cruce de color agotado o RGB sin datos", MOTIVO_CRUCE_COLOR);
+      registrarCiclo(ahora,numNegros); congelarPerdida(); return;
+    }
+    // Exigir lecturas IR utiles consecutivas, sin cambiar las protecciones de arriba.
+    bool irUtil=numNegros>0 && numNegros<NUM_SENSORES;
+    bool irCentro=irUtil && lecturas[2]==LOW && fabs(errorIRColor(numNegros))<=0.5f;
+    if (irUtil) {
+      ++irUtilCruce; if (irCentro) ++irCentroCruce; else ++irLateralCruce;
+      if (primeraIRCruce<0) primeraIRCruce=(long)(ahora-inicioCruce);
+      mascaraSalidaCruce=mascaraActual;
+    }
+    if (irUtil && (!salidaCentradaColor || irCentro)) {
+      if(muestrasFinColor<MUESTRAS_FIN_COLOR) ++muestrasFinColor;
+    } else {
+      if(muestrasFinColor>0) ++rechazosFinColor;
+      muestrasFinColor=0;
+    }
+    if (muestrasFinColor>=MUESTRAS_FIN_COLOR) {
+      ++crucesCompletos; colorCruce = COLOR_NINGUNO; resultadoCruce="COMPLETO";
+      ultimaDuracionColor=ahora-inicioCruce; ultimoCruceCompleto=true;
+      ultimoFinColor=ahora; observarFinColor=true; muestrasFinColor=0;
+      if (traza) Serial.println("CRUCE FIN: linea recuperada");
+      // El bloque original de linea valida recupera SIGUIENDO y reinicia el filtro.
+    } else {
+      ordenCruceColor(numNegros);
+      aplicarMotores(); registrarCiclo(ahora,numNegros);
+      if (traza && ahora-ultimoInstanteImpresionMs >= PERIODO_IMPRESION_MS) {
+        ultimoInstanteImpresionMs=ahora; imprimirEstado(numNegros);
+      }
+      return;
+    }
+  }
+
+  if (atenderGiro(ahora,numNegros,inicioBusquedaEsteCiclo)) {
+    aplicarMotores(); registrarCiclo(ahora,numNegros);
+    if (traza && ahora-ultimoInstanteImpresionMs >= PERIODO_IMPRESION_MS) {
+      ultimoInstanteImpresionMs=ahora; imprimirEstado(numNegros);
+    }
+    return;
+  }
+  if (atenderVerificacion(ahora,numNegros)) {
+    comandoIzq = comandoDer = 0;
+    if (estado != DETENIDO && MOTORES_HABILITADOS) frenar();
+    registrarCiclo(ahora,numNegros);
+    return;
+  }
+
+  if (numNegros == 0) {
+    // --- Sin línea: primero tolerancia, después búsqueda por pulsos ---
+    if (estado == SIGUIENDO) {
+      ++perdidas;
+      estado = TOLERANCIA;
+      inicioPerdidaMs = ahora;
+    } else if (estado == TOLERANCIA && ahora - inicioPerdidaMs > TIEMPO_TOLERANCIA_MS) {
+      ++busquedas;
+      colorPendiente = COLOR_NINGUNO;
+      iniciarBusqueda(ahora);
+      inicioBusquedaEsteCiclo=true;
+    }
+    if (estado == BUSCANDO && !avanzarBusqueda(ahora)) { registrarCiclo(ahora,numNegros); return; }
+    // En TOLERANCIA se mantiene la última orden (comandoIzq y comandoDer no cambian)
+  } else {
+    // --- Hay línea ---
+    if (estado != SIGUIENDO) {
+      ++recuperadas;
+      if (estado == BUSCANDO && traza) Serial.println("Linea recuperada.");
+      estado = SIGUIENDO;
+      reiniciarFiltro = true;
+    }
+
+    if (numNegros == NUM_SENSORES) {
+      // Todo negro: cruce, marca o carro levantado. Se mantiene la última orden.
+      if (!todoNegroActivo) {
+        todoNegroActivo = true;
+        inicioTodoNegroMs = ahora;
+      } else if (ahora - inicioTodoNegroMs > TIEMPO_TODO_NEGRO_MS) {
+        detenerPorSeguridad("todos los sensores en negro (carro levantado?)", MOTIVO_TODO_NEGRO);
+        registrarCiclo(ahora,numNegros);
+        return;
+      }
+    } else {
+      seguirLinea(numNegros);
+    }
+  }
+
+  aplicarMotores();
+  registrarCiclo(ahora,numNegros);
+  if (inicioBusquedaEsteCiclo) congelarPerdida();
+
+  if (traza && ahora - ultimoInstanteImpresionMs >= PERIODO_IMPRESION_MS) {
+    ultimoInstanteImpresionMs = ahora;
+    imprimirEstado(numNegros);
+  }
+}
