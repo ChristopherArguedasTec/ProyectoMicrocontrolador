@@ -59,7 +59,7 @@ flowchart LR
 | I2C con la Pi (bus A): SDA, SCL | 21, 22 |
 | I2C con el APDS-9960 (bus B): SDA, SCL | 32, 33 |
 | Interrupción del APDS-9960 (INT) | 27 |
-| Sensor de línea S1 a S5 | 36, 39, 34, 35, 19 |
+| Sensor de línea S1 a S5 | 39, 36, 34, 35, 19 (desde V1; antes 36 y 39 estaban invertidos) |
 | Driver: PWMA, AIN1, AIN2 | 25, 26, 14 |
 | Driver: PWMB, BIN1, BIN2 | 13, 16, 17 |
 | Driver: STBY | 4 |
@@ -75,8 +75,16 @@ Cada carpeta numerada es una entrada de la bitácora. Guarda los programas de es
 | 02 | 24/10/2026 | [Prueba de motores y drivers](02_prueba_motores_drivers/BITACORA.md) | Los 4 motores se mueven con 2 TB6612FNG, ya calibrados |
 | 03 | 01/11/2026 | [Seguidor de línea con INICIO y FIN](03_seguidor_inicio_fin/BITACORA.md) | Control PD, búsqueda de línea, paros de seguridad y mando desde la Pi |
 | 04 | 03/11/2026 | [Interfaz web con NiceGUI](04_interfaz_web_nicegui/BITACORA.md) | INICIO, FIN y estado del carro desde el navegador |
+| 05 | Noviembre 2026 | [Seguidor de línea de referencia, V1–V2](05_seguidor_referencia/BITACORA.md) | Interfaz serial local, corrección S1/S2, memoria lateral y registro de eventos |
+| 06 | Noviembre 2026 | [Integración y diagnóstico RGB, V3–V5](06_integracion_rgb/BITACORA.md) | APDS-9960 en el carro con interrupción, anticipación del cruce y registro en marcha |
+| 07 | Noviembre 2026 | [Sintonización PD y recuperación de línea, V6–V8.1](07_sintonizacion_seguimiento/BITACORA.md) | Ajuste serial del PD, recuperación, giro asistido y diagnóstico de la primera pérdida |
+| 08 | Noviembre 2026 | [Firmas RGB y cruce de segmentos, V9–V10.4](08_calibracion_cruce_rgb/BITACORA.md) | Los tres colores se confirmaron en marcha (7 de 9 cruces completos) |
+| 09 | Noviembre 2026 | [Conteo y acciones por color, V11–V11.1](09_acciones_color/BITACORA.md) | Freno de 10 s, cambio de velocidad, retroceso por historial y contadores |
+| 10 | 30/11/2026 | [Bifurcación en Y, V12](10_bifurcacion_y/BITACORA.md) | Selección de rama izquierda o derecha con marca transversal |
 
 Las fechas de las entradas 01 a 03 son las de última modificación de los archivos, no necesariamente las del día de la prueba.
+
+Las entradas 05 a 10 son versiones acumulativas del firmware del ESP32 (V1 a V12): cada una conserva lo anterior, salvo los cambios indicados. Estas versiones se manejan por el monitor serial a 115200 baud y todavía **no** incluyen la comunicación I2C con la Raspberry Pi. La [memoria técnica del firmware](docs/Memoria_tecnica_firmware_V1_V12.pdf) describe cada versión, las pruebas y sus resultados, y los comandos de configuración.
 
 ## Estructura del repositorio
 
@@ -94,8 +102,15 @@ ProyectoMicrocontrolador/
 │   └── pi/  interfaz_grafica.py, protocolo_esp32.py
 ├── 04_interfaz_web_nicegui/
 │   └── pi/  interfaz_web.py, protocolo_esp32.py
+├── 05_seguidor_referencia/          LF6_Referencia_V1, V2
+├── 06_integracion_rgb/              LF6_Anticipacion_RGB_V3, V4, LF6_Diagnostico_RGB_V5
+├── 07_sintonizacion_seguimiento/    V6, V7, V8, V8_1
+├── 08_calibracion_cruce_rgb/        V9, V10, V10_1, V10_2, V10_3, V10_4
+├── 09_acciones_color/               LF6_Acciones_Color_V11, V11_1
+├── 10_bifurcacion_y/                LF6_Bifurcacion_Y_V12
 └── docs/
-    └── Proyecto_Microprocesador_II_SEM_2026.pdf
+    ├── Proyecto_Microprocesador_II_SEM_2026.pdf
+    └── Memoria_tecnica_firmware_V1_V12.pdf
 ```
 
 Cada programa del ESP32 está en una carpeta con su mismo nombre, porque el Arduino IDE lo exige.
@@ -143,17 +158,22 @@ Códigos de respuesta: `OK`, `ERR_COMANDO`, `ERR_EN_MOVIMIENTO`, `ERR_PARAMETRO`
 
 ## Estado de los requisitos
 
+Estado con el firmware V12 (30/11/2026), según la memoria técnica:
+
 | Requisito | Estado |
 |---|---|
-| Comunicación I2C con verificación CRC-8 | Hecho |
-| Seguir la línea de tape negro | Implementado; falta evaluarlo en el circuito completo |
-| INICIO, FIN y estado en la interfaz | Hecho |
-| Detectar colores | Hecho por separado (entradas 00 y 01); falta integrarlo al carro |
-| Interrupciones en el microcontrolador | Solo en la demo de color (01); hay que recuperarlas al integrar el sensor |
-| Acciones por color, conteo y asociación en la interfaz | Pendiente |
-| Mensaje de error al configurar con el carro en movimiento | Pendiente |
-| Dos velocidades y retroceso | Probado por separado (entrada 02); falta integrarlo |
-| Bifurcación en "Y" y elección desde la interfaz | Pendiente |
+| Seguir la línea de tape negro y curvas | Circuito negro completado, pero con pérdidas y barridos frecuentes. Falta la robustez en el circuito final |
+| Detectar rojo, verde y azul | Lectura estática correcta y los tres colores confirmados en marcha (7 de 9 cruces completos en V10.3) |
+| Frenar 10 s | Verificado (prueba Y1): acción iniciada y terminada, y cruce rojo completo |
+| Dos velocidades | Cambio de PWM 360 a 480 verificado (Z1). Falta confirmar el regreso a 360 y que el cambio sea apreciable en la pista final |
+| Retroceder 3 s | 3000 ms ejecutados (Z2). El retorno se interrumpió a los 2711 ms. Faltan las curvas. Es lazo abierto |
+| Conteo de segmentos por color | Contadores coherentes en Y1, Y3, Z1 y Z2. Falta un ensayo integral |
+| Bifurcación en "Y" | Ambas rutas funcionaron, según el equipo, con una marca transversal más delgada. No hay registros YINFO |
+| Interrupciones en el microcontrolador | Implementadas desde V3: la ISR del APDS-9960 (GPIO 27) solo levanta una bandera |
+| Comunicación I2C con la Pi (CRC-8) | Hecha en las entradas 01 y 03, pero V1–V12 no la incluyen. **Pendiente integrarla en V12** |
+| Interfaz: INICIO, FIN, configuración de colores y ruta, error en movimiento y contadores en tiempo real | INICIO, FIN y estado hechos (entrada 04). El resto depende de integrar V12 con la Pi |
+
+**Prioridad siguiente:** agregar a V12 el esclavo I2C (0x42) y el protocolo de la entrada 03, y extender `protocolo_esp32.py` e `interfaz_web.py` con los comandos reservados `CONFIG_ACCIONES`, `CONFIG_BIFURCACION` y `REINICIAR_CONTADORES`.
 
 ## Seguridad eléctrica
 
