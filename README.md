@@ -81,10 +81,11 @@ Cada carpeta numerada es una entrada de la bitácora. Guarda los programas de es
 | 08 | Noviembre 2026 | [Firmas RGB y cruce de segmentos, V9–V10.4](08_calibracion_cruce_rgb/BITACORA.md) | Los tres colores se confirmaron en marcha (7 de 9 cruces completos) |
 | 09 | Noviembre 2026 | [Conteo y acciones por color, V11–V11.1](09_acciones_color/BITACORA.md) | Freno de 10 s, cambio de velocidad, retroceso por historial y contadores |
 | 10 | 30/11/2026 | [Bifurcación en Y, V12](10_bifurcacion_y/BITACORA.md) | Selección de rama izquierda o derecha con marca transversal |
+| 11 | 02/12/2026 | [Integración I2C e interfaz completa, V13](11_integracion_i2c_interfaz/BITACORA.md) | V12 manejado desde la Pi: ruta, acción por color, contadores, error en movimiento y watchdog |
 
 Las fechas de las entradas 01 a 03 son las de última modificación de los archivos, no necesariamente las del día de la prueba.
 
-Las entradas 05 a 10 son versiones acumulativas del firmware del ESP32 (V1 a V12): cada una conserva lo anterior, salvo los cambios indicados. Estas versiones se manejan por el monitor serial a 115200 baud y todavía **no** incluyen la comunicación I2C con la Raspberry Pi. La [memoria técnica del firmware](docs/Memoria_tecnica_firmware_V1_V12.pdf) describe cada versión, las pruebas y sus resultados, y los comandos de configuración.
+Las entradas 05 a 10 son versiones acumulativas del firmware del ESP32 (V1 a V12): cada una conserva lo anterior, salvo los cambios indicados. Estas versiones se manejan por el monitor serial a 115200 baud y no incluyen la comunicación I2C con la Raspberry Pi; esa integración se hizo en V13 (entrada 11). La [memoria técnica del firmware](docs/Memoria_tecnica_firmware_V1_V12.pdf) describe cada versión, las pruebas y sus resultados, y los comandos de configuración.
 
 ## Estructura del repositorio
 
@@ -108,9 +109,11 @@ ProyectoMicrocontrolador/
 ├── 08_calibracion_cruce_rgb/        V9, V10, V10_1, V10_2, V10_3, V10_4
 ├── 09_acciones_color/               LF6_Acciones_Color_V11, V11_1
 ├── 10_bifurcacion_y/                LF6_Bifurcacion_Y_V12
+├── 11_integracion_i2c_interfaz/     LF6_Interfaz_V13, pi/ (interfaz_web.py, protocolo_esp32.py), INSTALACION.txt
 └── docs/
     ├── Proyecto_Microprocesador_II_SEM_2026.pdf
-    └── Memoria_tecnica_firmware_V1_V12.pdf
+    ├── Memoria_tecnica_firmware_V1_V12.pdf
+    └── Mapa_conexiones_carrito.pdf
 ```
 
 Cada programa del ESP32 está en una carpeta con su mismo nombre, porque el Arduino IDE lo exige.
@@ -122,16 +125,21 @@ Cada programa del ESP32 está en una carpeta con su mismo nombre, porque el Ardu
 2. Abrir el `.ino` de la entrada que se quiere probar y cargarlo. Si aparece `Wrong boot mode`, mantener presionado BOOT mientras dice `Connecting...`.
 3. El Serial Monitor trabaja a 115200 baud.
 
+**Versión actual: V13** (entrada 11). Su firmware y los archivos de Python de su carpeta `pi/` van juntos. La guía completa de instalación y las pruebas de aceptación están en [`11_integracion_i2c_interfaz/INSTALACION.txt`](11_integracion_i2c_interfaz/INSTALACION.txt).
+
 ### Raspberry Pi
-Los archivos de la carpeta `pi/` de cada entrada van en `~/proyecto_carrito`. Con I2C habilitado en `raspi-config`:
+Los archivos de la carpeta `pi/` de la entrada que se use van en `~/proyecto_carrito`. Con I2C habilitado en `raspi-config`:
 
 ```bash
 cd ~/proyecto_carrito
 python3 -m venv venv
 source venv/bin/activate
 pip install smbus2 nicegui
+i2cdetect -y 1              # debe aparecer 42
 python interfaz_web.py      # luego abrir http://IP_DE_LA_PI:8080
 ```
+
+La batería de 8 V de los motores se conecta de último y se desconecta antes de cerrar la interfaz.
 
 Se enciende primero la Pi y luego el ESP32, para que el bus I2C no quede en un estado inválido.
 
@@ -143,22 +151,23 @@ Se enciende primero la Pi y luego el ESP32, para que el bus I2C no quede en un e
 - La Pi espera 10 ms entre escribir y leer, porque el ESP32 precarga la respuesta con `Wire.slaveWrite`.
 - **Watchdog:** si el ESP32 pasa más de 1 s sin comandos válidos, detiene el carro.
 
-| Comando | Código | Estado |
+| Comando | Código | Desde |
 |---|---|---|
-| `PING` | 0x01 | Implementado |
-| `LEER_ESTADO` | 0x02 | Implementado (entrada 03) |
-| `LEER_COLOR` | 0x03 | Implementado (entrada 01) |
-| `INICIAR` | 0x10 | Implementado (entrada 03) |
-| `DETENER` | 0x11 | Implementado (entrada 03) |
-| `CONFIG_ACCIONES` | 0x20 | Reservado |
-| `CONFIG_BIFURCACION` | 0x21 | Reservado |
-| `REINICIAR_CONTADORES` | 0x22 | Reservado |
+| `PING` | 0x01 | Entrada 01 |
+| `LEER_ESTADO` | 0x02 | Entrada 03; en V13 incluye el último color y los contadores |
+| `LEER_COLOR` | 0x03 | Solo entrada 01 (demo) |
+| `LEER_CONFIG` | 0x04 | V13 |
+| `INICIAR` | 0x10 | Entrada 03 |
+| `DETENER` | 0x11 | Entrada 03 |
+| `CONFIG_ACCIONES` | 0x20 | V13 |
+| `CONFIG_BIFURCACION` | 0x21 | V13 |
+| `REINICIAR_CONTADORES` | 0x22 | V13 |
 
-Códigos de respuesta: `OK`, `ERR_COMANDO`, `ERR_EN_MOVIMIENTO`, `ERR_PARAMETRO`, `ERR_CRC` y `ERR_SIN_LINEA`. Todo está definido en `protocolo_esp32.py`.
+Códigos de respuesta: `OK`, `ERR_COMANDO`, `ERR_EN_MOVIMIENTO`, `ERR_PARAMETRO`, `ERR_CRC`, `ERR_SIN_LINEA` y `ERR_RGB` (V13). El detalle de los datos de cada respuesta está en la [bitácora 11](11_integracion_i2c_interfaz/BITACORA.md#protocolo). Todo está definido en `protocolo_esp32.py`.
 
 ## Estado de los requisitos
 
-Estado con el firmware V12 (30/11/2026), según la memoria técnica:
+Estado con el firmware V13 (02/12/2026). Los resultados de las pruebas son los de V12, según la memoria técnica; V13 conserva ese comportamiento y agrega el mando por I2C.
 
 | Requisito | Estado |
 |---|---|
@@ -170,10 +179,11 @@ Estado con el firmware V12 (30/11/2026), según la memoria técnica:
 | Conteo de segmentos por color | Contadores coherentes en Y1, Y3, Z1 y Z2. Falta un ensayo integral |
 | Bifurcación en "Y" | Ambas rutas funcionaron, según el equipo, con una marca transversal más delgada. No hay registros YINFO |
 | Interrupciones en el microcontrolador | Implementadas desde V3: la ISR del APDS-9960 (GPIO 27) solo levanta una bandera |
-| Comunicación I2C con la Pi (CRC-8) | Hecha en las entradas 01 y 03, pero V1–V12 no la incluyen. **Pendiente integrarla en V12** |
-| Interfaz: INICIO, FIN, configuración de colores y ruta, error en movimiento y contadores en tiempo real | INICIO, FIN y estado hechos (entrada 04). El resto depende de integrar V12 con la Pi |
+| Comunicación I2C con la Pi (CRC-8) | Integrada en V13, con 8 comandos y un watchdog de 1 s. Falta registrar las pruebas |
+| Interfaz: INICIO, FIN, configuración de colores y ruta, error en movimiento y contadores en tiempo real | Implementada en V13. Faltan las pruebas de aceptación y la prueba en pista |
+| Mismo color antes de 15 s | V13: cuenta el segmento, pero no repite la acción |
 
-**Prioridad siguiente:** agregar a V12 el esclavo I2C (0x42) y el protocolo de la entrada 03, y extender `protocolo_esp32.py` e `interfaz_web.py` con los comandos reservados `CONFIG_ACCIONES`, `CONFIG_BIFURCACION` y `REINICIAR_CONTADORES`.
+**Prioridad siguiente:** hacer las pruebas de aceptación de V13 sin motores y una prueba integral en la pista desde la interfaz, y registrar los resultados en la bitácora 11.
 
 ## Seguridad eléctrica
 
