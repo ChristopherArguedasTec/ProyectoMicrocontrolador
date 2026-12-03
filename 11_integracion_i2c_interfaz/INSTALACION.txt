@@ -1,0 +1,131 @@
+REINSTALAR EL CARRITO (VERSION V13: ESP32 POR I2C + INTERFAZ COMPLETA)
+=====================================================================
+
+CONTENIDO DE ESTA CARPETA
+  pi\protocolo_esp32.py        Comunicacion I2C Raspberry Pi <-> ESP32 (V13)
+  pi\interfaz_web.py           Interfaz web completa (V13): INICIO/FIN, estado,
+                               ruta de la bifurcacion, accion por color y contadores
+  esp32\LF6_Interfaz_V13\LF6_Interfaz_V13.ino
+                               Programa del ESP32 (V13)
+  Mapa_conexiones_carrito.pdf  Conexiones del carro (ver nota de S1/S2 en el paso 6)
+  SPEC_AGENTE.md               Mismos pasos en formato para otro agente
+
+IMPORTANTE: los tres archivos (los dos .py y el .ino) van juntos. La interfaz
+V13 no funciona con un ESP32 que tenga el programa anterior (LF6 o V12).
+
+
+PROGRAMAS QUE NECESITA LA COMPUTADORA (WINDOWS)
+  - Raspberry Pi Imager, solo si hay que grabar la tarjeta de nuevo.
+  - PuTTY (o "ssh" en PowerShell), para entrar a la Raspberry.
+  - Arduino IDE con el paquete "esp32" de Espressif (3.3.12) y la placa
+    "ESP32 Dev Module".
+
+
+PASO 1. CARGAR EL ESP32 (Arduino IDE)
+  1. Bateria de 8 V DESCONECTADA. ESP32 conectado por USB a la computadora.
+  2. Abrir esp32\LF6_Interfaz_V13\LF6_Interfaz_V13.ino.
+  3. Placa: ESP32 Dev Module. Puerto: el COM del ESP32.
+  4. Upload, manteniendo BOOT presionado durante "Connecting...".
+  5. Desconectar el ESP32 de la computadora.
+  Nota: sin la Raspberry conectada, el Monitor Serie repite
+  "Bus A sin reposo...". Es normal.
+
+
+PASO 2. GRABAR LA TARJETA (solo si la Raspberry se borro)
+  Raspberry Pi Imager:
+    Dispositivo: Raspberry Pi 5. Sistema: Raspberry Pi OS (64-bit).
+    Personalizacion: hostname, usuario y contrasena, Wi-Fi (pais CR),
+    SSH activado con contrasena.
+  Escribir, poner la tarjeta, encender y esperar 2 o 3 minutos.
+  Si la Raspberry ya estaba instalada, saltar al paso 3.
+
+
+PASO 3. PREPARAR LA RASPBERRY (PuTTY: Host Name = nombre.local)
+  sudo apt update
+  sudo apt install -y i2c-tools python3-venv unzip
+  sudo raspi-config nonint do_i2c 0
+  ls /dev/i2c-1
+      -> debe responder /dev/i2c-1. Si no: sudo reboot y repetir.
+  mkdir -p ~/proyecto_carrito
+  cd ~/proyecto_carrito
+  [ -d venv ] || python3 -m venv venv
+  source venv/bin/activate
+  pip install --upgrade pip
+  pip install smbus2 nicegui
+
+  Opcional, hotspot del telefono:
+  sudo nmcli connection add type wifi con-name "telefono" ifname wlan0 ssid "NOMBRE" wifi-sec.key-mgmt wpa-psk wifi-sec.psk "CLAVE"
+
+
+PASO 4. COPIAR LOS ARCHIVOS (PowerShell en la computadora)
+  Abrir la carpeta "pi", escribir powershell en la barra de direcciones y:
+    scp protocolo_esp32.py interfaz_web.py USUARIO@nombre.local:~/proyecto_carrito/
+  (Si pregunta "continue connecting", escribir yes; luego la contrasena.)
+
+  Alternativa: subir el zip completo y descomprimirlo en la Raspberry:
+    scp reinstalacion_carrito_V13.zip USUARIO@nombre.local:~/
+  y en PuTTY:
+    cd ~ && unzip -o reinstalacion_carrito_V13.zip -d ~/carrito_V13
+    cp ~/carrito_V13/pi/*.py ~/proyecto_carrito/
+
+  Verificar:
+    ls ~/proyecto_carrito
+      -> protocolo_esp32.py, interfaz_web.py y venv
+
+
+PASO 5. CONEXIONES I2C (todo apagado, bateria de 8 V desconectada)
+  Raspberry pin 3 (SDA) -> ESP32 GPIO 21
+  Raspberry pin 5 (SCL) -> ESP32 GPIO 22
+  Raspberry pin 6 (GND) -> ESP32 GND
+  USB de la Raspberry   -> USB-C del ESP32
+
+
+PASO 6. OTRAS CONEXIONES DEL ESP32 (sin cambios respecto al mapa)
+  Sensor de color: GPIO 32 (SDA), 33 (SCL) y 27 (INT).
+  Ojo: los sensores de linea S1 y S2 estan en GPIO 39 y 36
+  (al reves que en el mapa de conexiones de octubre).
+
+
+PASO 7. ABRIR LA INTERFAZ
+  cd ~/proyecto_carrito
+  source venv/bin/activate
+  i2cdetect -y 1            -> debe aparecer 42
+  python interfaz_web.py
+  Abrir en el navegador la direccion que muestra NiceGUI con la IP de la red
+  (por ejemplo http://192.168.1.45:8080; la IP tambien sale con hostname -I).
+  Abajo de "Control del carrito" debe decir ESP32 CONECTADO y Detenido.
+  Para cerrar: desconectar primero la bateria de 8 V y luego Ctrl+C.
+
+
+PASO 8. CONFIGURAR ANTES DE CADA PRUEBA (carro detenido)
+  - Bifurcacion: Izquierda o Derecha.
+  - Accion de cada color (rojo, verde, azul): Ninguna, Frenar, Retroceso o Velocidad.
+  La configuracion vive en el ESP32: al apagarlo o reiniciarlo vuelve a
+  acciones "Ninguna" y ruta Izquierda.
+
+
+PASO 9. PRUEBAS SIN MOTORES (bateria de 8 V desconectada)
+  - Cambiar ruta y acciones con el carro detenido -> "Configuracion guardada".
+  - INICIO sobre el tape -> "Siguiendo la linea".
+  - En marcha, cambiar una accion o la ruta -> ventana de Error y el selector
+    vuelve a lo que tenia.
+  - "Reiniciar contadores" en marcha -> ventana de Error.
+  - FIN -> "Detenido".
+  Luego en la pista, conectando la bateria de 8 V DE ULTIMO.
+
+
+FUNCIONAMIENTO V13 (QUE CAMBIO)
+  - El ESP32 se maneja desde la interfaz por I2C (direccion 0x42).
+  - Watchdog de 1 s: si la Pi deja de enviar comandos en marcha, el carro se detiene
+    (LED: 7 parpadeos). Si se cierran todas las paginas, la interfaz envia FIN.
+  - Mismo color antes de 15 s: el contador aumenta pero la accion no se repite.
+  - La configuracion se rechaza si el carro no esta detenido.
+  - Los contadores solo se borran con "Reiniciar contadores".
+  - El carro arranca en velocidad lenta (PWM 360); la accion Velocidad alterna con 480.
+  - Comandos por Monitor Serie desactivados (COMANDOS_SERIAL = false).
+    BOOT todavia DETIENE el carro.
+
+
+APAGAR LA RASPBERRY
+  sudo shutdown now
+  Esperar unos 10 segundos antes de quitar la alimentacion.
