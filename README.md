@@ -82,6 +82,7 @@ Cada carpeta numerada es una entrada de la bitácora. Guarda los programas de es
 | 09 | Noviembre 2026 | [Conteo y acciones por color, V11–V11.1](09_acciones_color/BITACORA.md) | Freno de 10 s, cambio de velocidad, retroceso por historial y contadores |
 | 10 | 30/11/2026 | [Bifurcación en Y, V12](10_bifurcacion_y/BITACORA.md) | Selección de rama izquierda o derecha con marca transversal |
 | 11 | 02/12/2026 | [Integración I2C e interfaz completa, V13](11_integracion_i2c_interfaz/BITACORA.md) | V12 manejado desde la Pi: ruta, acción por color, contadores, error en movimiento y watchdog |
+| 12 | 02/12/2026 | [**Versión integral final**](12_version_integral_final/BITACORA.md) | Código de V13 documentado por completo, con su [documentación técnica](12_version_integral_final/DOCUMENTACION.md) |
 
 Las fechas de las entradas 01 a 03 son las de última modificación de los archivos, no necesariamente las del día de la prueba.
 
@@ -110,6 +111,8 @@ ProyectoMicrocontrolador/
 ├── 09_acciones_color/               LF6_Acciones_Color_V11, V11_1
 ├── 10_bifurcacion_y/                LF6_Bifurcacion_Y_V12
 ├── 11_integracion_i2c_interfaz/     LF6_Interfaz_V13, pi/ (interfaz_web.py, protocolo_esp32.py), INSTALACION.txt
+├── 12_version_integral_final/       ★ versión que se entrega: firmware y Python documentados,
+│                                    DOCUMENTACION.md, INSTALACION.txt
 └── docs/
     ├── Proyecto_Microprocesador_II_SEM_2026.pdf
     ├── Memoria_tecnica_firmware_V1_V12.pdf
@@ -125,7 +128,7 @@ Cada programa del ESP32 está en una carpeta con su mismo nombre, porque el Ardu
 2. Abrir el `.ino` de la entrada que se quiere probar y cargarlo. Si aparece `Wrong boot mode`, mantener presionado BOOT mientras dice `Connecting...`.
 3. El Serial Monitor trabaja a 115200 baud.
 
-**Versión actual: V13** (entrada 11). Su firmware y los archivos de Python de su carpeta `pi/` van juntos. La guía completa de instalación y las pruebas de aceptación están en [`11_integracion_i2c_interfaz/INSTALACION.txt`](11_integracion_i2c_interfaz/INSTALACION.txt).
+**Versión final:** [`12_version_integral_final`](12_version_integral_final/). Su firmware `Version_final_Interfaz_y_funcionalidades.ino` y los archivos de su carpeta `pi/` van juntos. La guía de instalación y las pruebas de aceptación están en [`INSTALACION.txt`](12_version_integral_final/INSTALACION.txt), y el funcionamiento completo, en [`DOCUMENTACION.md`](12_version_integral_final/DOCUMENTACION.md).
 
 ### Raspberry Pi
 Los archivos de la carpeta `pi/` de la entrada que se use van en `~/proyecto_carrito`. Con I2C habilitado en `raspi-config`:
@@ -167,7 +170,7 @@ Códigos de respuesta: `OK`, `ERR_COMANDO`, `ERR_EN_MOVIMIENTO`, `ERR_PARAMETRO`
 
 ## Estado de los requisitos
 
-Estado con el firmware V13 (02/12/2026). Los resultados de las pruebas son los de V12, según la memoria técnica; V13 conserva ese comportamiento y agrega el mando por I2C.
+Estado con la versión integral final (02/12/2026), que tiene el mismo código que V13. Los resultados de las pruebas son los de V12, según la memoria técnica; V13 conserva ese comportamiento y agrega el mando por I2C.
 
 | Requisito | Estado |
 |---|---|
@@ -183,7 +186,7 @@ Estado con el firmware V13 (02/12/2026). Los resultados de las pruebas son los d
 | Interfaz: INICIO, FIN, configuración de colores y ruta, error en movimiento y contadores en tiempo real | Implementada en V13. Faltan las pruebas de aceptación y la prueba en pista |
 | Mismo color antes de 15 s | V13: cuenta el segmento, pero no repite la acción |
 
-**Prioridad siguiente:** hacer las pruebas de aceptación de V13 sin motores y una prueba integral en la pista desde la interfaz, y registrar los resultados en la bitácora 11.
+**Prioridad siguiente:** hacer las pruebas de aceptación de la versión final sin motores y una prueba integral en la pista desde la interfaz, y registrar los resultados en la bitácora 12.
 
 ## Seguridad eléctrica
 
